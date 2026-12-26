@@ -552,7 +552,7 @@ var Table = class {
   }
   join(pid, name, ava) {
     let i = this.seatOf(pid);
-    const r = this.r, a = Math.min(7, Math.max(0, Number(ava) | 0));
+    const r = this.r, a = Math.min(11, Math.max(0, Number(ava) | 0));
     if (i < 0) {
       i = [0, 2, 1, 3].find((k) => !r.seats[k]) ?? -1;
       if (i < 0) return false;
@@ -882,7 +882,7 @@ var index_default = {
   async fetch(req, env) {
     const u = new URL(req.url), o = req.headers.get("Origin") ?? "", ok = (env.ORIGINS ?? "").split(",").includes(o) || /^(https?|capacitor):\/\/localhost(:\d+)?$/.test(o), cors = { "Access-Control-Allow-Origin": ok ? o : "null", "Access-Control-Allow-Methods": "POST", Vary: "Origin" };
     if (req.method === "OPTIONS") return new Response(null, { headers: cors });
-    if (u.pathname === "/") return new Response("Qafoon server is up.");
+    if (u.pathname === "/" || u.pathname === "/health") return new Response("Qafoon server is up.");
     if (!ok) return new Response("not here", { status: 403 });
     if (req.method === "POST" && u.pathname === "/new") return Response.json({ code: await openTable(env, false) }, { headers: cors });
     if (req.method === "POST" && u.pathname === "/quick") return Response.json({ code: await env.LOBBY.get(env.LOBBY.idFromName("one")).quick(u.searchParams.get("not") ?? "") }, { headers: cors });
