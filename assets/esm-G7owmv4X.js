@@ -1,2 +1,0 @@
-const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["./web-BOHkgx9X.js","./dist-Dj_Dpjir.js"])))=>i.map(i=>d[i]);
-import{n}from"./dist-Dj_Dpjir.js";import{t}from"./index-Cfo9W4VD.js";var e;{let n=e||={};n.Heavy=`HEAVY`,n.Medium=`MEDIUM`,n.Light=`LIGHT`}var r;{let n=r||={};n.Success=`SUCCESS`,n.Warning=`WARNING`,n.Error=`ERROR`}var i=n(`Haptics`,{web:()=>t(()=>import(`./web-BOHkgx9X.js`).then(n=>()=>new n.HapticsWeb),__vite__mapDeps([0,1]),import.meta.url)});export{i as Haptics,e as ImpactStyle,r as t};
