@@ -1,0 +1,898 @@
+// server/src/index.ts
+import { DurableObject } from "cloudflare:workers";
+
+// src/core/game.ts
+var HAND = 12;
+var GROUND = 4;
+var NARAS = 5;
+var TAKNARAS = 6;
+var suitOf = (c) => c / 13 | 0;
+var rankOf = (c) => c % 13;
+var teamOf = (s) => s & 1;
+var DEFAULTS = { target: 104, minBid: 7, allPass: "redeal" };
+function power(c, m) {
+  const r = rankOf(c);
+  if (m === NARAS) return 12 - r;
+  if (m === TAKNARAS) return r === 12 ? 12 : 11 - r;
+  return r;
+}
+function winnerOf(trick, m) {
+  let best = trick[0];
+  for (const p of trick.slice(1)) {
+    const a = suitOf(p.card), b = suitOf(best.card);
+    if (a === b ? power(p.card, m) > power(best.card, m) : a === m) best = p;
+  }
+  return best.seat;
+}
+function legalCards(hand, trick) {
+  if (!trick.length) return hand.slice();
+  const s = suitOf(trick[0].card), f = hand.filter((c) => suitOf(c) === s);
+  return f.length ? f : hand.slice();
+}
+var legalBids = (v) => {
+  const top = Math.max(0, ...v.bids.map((b) => b ?? 0)), out = [];
+  for (let n = Math.max(v.cfg.minBid, top + 1); n <= 13; n++) out.push(n);
+  return out;
+};
+var mustBid = (v) => v.cfg.allPass === "dealer" && v.bids.filter((b) => b === 0).length === 3;
+var legalModes = (bid) => bid === 13 ? [0, 1, 2, 3, 4, 5, 6] : [0, 1, 2, 3];
+function rand(s) {
+  s.rng = s.rng + 1831565813 | 0;
+  let t = Math.imul(s.rng ^ s.rng >>> 15, 1 | s.rng);
+  t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+  return ((t ^ t >>> 14) >>> 0) / 4294967296;
+}
+var below = (s, n) => Math.floor(rand(s) * n);
+function gather(s) {
+  const first = below(s, 2), pile = (t) => s.done.filter((d) => teamOf(winnerOf(d, s.mode)) === t).flatMap((d) => d.map((p) => p.card));
+  return [...s.dropped, ...pile(first), ...pile(1 - first), ...s.trick.map((p) => p.card), ...s.hands.flatMap((h) => h.slice().sort((x, y) => x - y)), ...s.ground];
+}
+function usedPack(s) {
+  const d = Array.from({ length: 52 }, (_, i) => i);
+  for (let i = 51; i > 0; i--) {
+    const j = below(s, i + 1);
+    [d[i], d[j]] = [d[j], d[i]];
+  }
+  const hands = [0, 1, 2, 3].map((i) => d.slice(i * 13, i * 13 + 13)), piles = [[], []];
+  let turn = 0;
+  for (let k = 0; k < 13; k++) {
+    const t = [];
+    for (let i = 0; i < 4; i++) {
+      const q = (turn + i) % 4, l = legalCards(hands[q], t), c = l[below(s, l.length)];
+      hands[q].splice(hands[q].indexOf(c), 1);
+      t.push({ seat: q, card: c });
+    }
+    turn = winnerOf(t, 0);
+    piles[teamOf(turn)].push(...t.map((p) => p.card));
+  }
+  return [...piles[0], ...piles[1]];
+}
+function deal(s, pack) {
+  for (let i = 3 + below(s, 2); i > 0; i--) {
+    const k = 6 + below(s, 41);
+    pack = [...pack.slice(k), ...pack.slice(0, k)];
+  }
+  const take = (n) => pack.splice(0, n), hands = [];
+  if (s.log.length === 0) s.dealer = below(s, 4);
+  for (let i = 0; i < 4; i++) {
+    if (i === 3) s.ground = take(GROUND);
+    hands[(s.dealer + i) % 4] = take(HAND);
+  }
+  s.hands = hands;
+  s.dropped = [];
+  if (s.log.length === 0) for (let c = 26; c < 39; c++) {
+    const q = hands.findIndex((h) => h.includes(c));
+    if (q >= 0) {
+      s.dealer = q;
+      s.club = c - 26;
+      break;
+    }
+  }
+  Object.assign(s, { phase: "bid", bids: [null, null, null, null], hakem: -1, bid: 0, mode: -1, trick: [], done: [], tricks: [0, 0], turn: s.dealer });
+}
+var opener = (v, hakem) => v.log.length ? v.dealer : hakem;
+var nextLead = (lead, scores) => scores[1 - teamOf(lead)] > scores[teamOf(lead)] ? (lead + 1) % 4 : lead;
+function newGame(seed2, cfg = {}) {
+  const s = { v: 2, cfg: { ...DEFAULTS, ...cfg }, rng: seed2 | 0, scores: [0, 0], log: [] };
+  deal(s, usedPack(s));
+  return s;
+}
+var viewFor = (s, me) => {
+  const { hands, rng, ground, ...rest } = s;
+  return structuredClone({ ...rest, dropped: me === s.hakem ? s.dropped : [], me, hand: hands[me], counts: hands.map((h) => h.length) });
+};
+function scoreRound(hakem, bid, mode, tricks) {
+  const t = teamOf(hakem), made = tricks[t] >= bid;
+  return { hakem, bid, mode, tricks: [...tricks], made, team: made ? t : 1 - t, pts: bid === 13 ? 26 : made ? bid : bid * 2 };
+}
+function allowed(s, seat, a) {
+  if (a.t === "next") return s.phase === "roundEnd";
+  if (seat !== s.turn) return false;
+  if (a.t === "bid") return s.phase === "bid" && (a.n === 0 ? !mustBid(s) : legalBids(s).includes(a.n));
+  if (a.t === "drop") return s.phase === "drop" && a.cards.length === GROUND && new Set(a.cards).size === GROUND && a.cards.every((c) => s.hands[seat].includes(c));
+  if (a.t === "mode") return s.phase === "mode" && legalModes(s.bid).includes(a.m);
+  return s.phase === "play" && legalCards(s.hands[seat], s.trick).includes(a.c);
+}
+function apply(s, seat, a) {
+  if (!allowed(s, seat, a)) throw new Error("illegal " + JSON.stringify(a) + " by " + seat);
+  const ev = [];
+  if (a.t === "next") {
+    s.dealer = nextLead(s.dealer, s.scores);
+    deal(s, gather(s));
+    ev.push({ t: "deal", dealer: s.dealer });
+  } else if (a.t === "bid") {
+    s.bids[seat] = a.n;
+    ev.push({ t: "bid", seat, n: a.n });
+    if (a.n < 13 && s.bids.some((b) => b === null)) s.turn = (seat + 1) % 4;
+    else {
+      const top = Math.max(...s.bids.map((b) => b ?? 0));
+      if (!top) {
+        ev.push({ t: "redeal" });
+        deal(s, gather(s));
+        ev.push({ t: "deal", dealer: s.dealer });
+      } else {
+        s.hakem = s.turn = s.bids.indexOf(top);
+        s.bid = top;
+        s.phase = "drop";
+        ev.push({ t: "hakem", seat: s.hakem, bid: top });
+        s.hands[s.hakem].push(...s.ground);
+        s.ground = [];
+        ev.push({ t: "pick", seat: s.hakem });
+      }
+    }
+  } else if (a.t === "drop") {
+    s.hands[seat] = s.hands[seat].filter((c) => !a.cards.includes(c));
+    s.dropped = a.cards.slice();
+    s.tricks[teamOf(seat)] = 1;
+    s.phase = "mode";
+    ev.push({ t: "drop", seat });
+  } else if (a.t === "mode") {
+    s.mode = a.m;
+    s.phase = "play";
+    s.turn = opener(s, seat);
+    ev.push({ t: "mode", seat, m: a.m });
+  } else {
+    const h = s.hands[seat];
+    h.splice(h.indexOf(a.c), 1);
+    const cut = s.trick.length > 0 && suitOf(a.c) === s.mode && suitOf(s.trick[0].card) !== s.mode;
+    s.trick.push({ seat, card: a.c });
+    ev.push({ t: "play", seat, card: a.c, cut });
+    if (s.trick.length < 4) s.turn = (seat + 1) % 4;
+    else {
+      const w = winnerOf(s.trick, s.mode);
+      s.tricks[teamOf(w)]++;
+      s.done.push(s.trick);
+      ev.push({ t: "trick", seat: w, plays: s.trick });
+      s.trick = [];
+      s.turn = w;
+      const t = teamOf(s.hakem);
+      if (s.tricks[t] >= s.bid || s.tricks[1 - t] > 13 - s.bid) {
+        const r = scoreRound(s.hakem, s.bid, s.mode, s.tricks);
+        s.scores[r.team] += r.pts;
+        s.log.push(r);
+        ev.push({ t: "round", log: r });
+        if (s.scores[r.team] >= s.cfg.target) {
+          s.phase = "gameEnd";
+          ev.push({ t: "game", team: r.team });
+        } else s.phase = "roundEnd";
+      }
+    }
+  }
+  return ev;
+}
+
+// src/core/ai.ts
+var bitOf = (c, m) => 1 << power(c, m);
+var cardOf = (s, p, m) => s * 13 + (m === NARAS ? 12 - p : m === TAKNARAS ? p === 12 ? 12 : 11 - p : p);
+var hi = (x) => 31 - Math.clz32(x);
+var lo = (x) => 31 - Math.clz32(x & -x);
+var count = (x) => {
+  let n = 0;
+  for (; x; x &= x - 1) n++;
+  return n;
+};
+var F = new Float64Array(20);
+var CLUMP = 0.8;
+var T = { suit: 0, p: 0 };
+function policy(H3, R3, seat, m, hak, n, ls, bs, bp, bseat) {
+  const o = seat * 4;
+  if (!n) {
+    const mine = m < 4 ? H3[o + m] : 0, theirs = m < 4 ? H3[(seat + 1 & 3) * 4 + m] | H3[(seat + 3 & 3) * 4 + m] : 0;
+    const rest = m < 4 ? R3[m] & ~mine : 0;
+    if (mine && theirs && teamOf(seat) === teamOf(hak) && count(mine) >= 2 && (mine > rest || count(mine) > count(rest))) {
+      T.suit = m;
+      T.p = hi(mine);
+      return;
+    }
+    let best2 = -1, bl = -1;
+    for (let s = 0; s < 4; s++) {
+      const h = H3[o + s];
+      if (!h || s === m) continue;
+      if (h > (R3[s] & ~h)) {
+        const l = 20 - count(h);
+        if (l > bl) {
+          bl = l;
+          best2 = s;
+        }
+      }
+    }
+    if (best2 >= 0) {
+      T.suit = best2;
+      T.p = hi(H3[o + best2]);
+      return;
+    }
+    bl = -1;
+    for (let s = 0; s < 4; s++) {
+      const h = H3[o + s];
+      if (!h || s === m) continue;
+      const l = count(h);
+      if (l > bl) {
+        bl = l;
+        best2 = s;
+      }
+    }
+    if (best2 < 0) best2 = m;
+    T.suit = best2;
+    T.p = lo(H3[o + best2]);
+    return;
+  }
+  const mates = ((bseat ^ seat) & 1) === 0, last = n === 3, f = H3[o + ls];
+  if (f) {
+    T.suit = ls;
+    const beat = bs === ls ? f & ~((2 << bp) - 1) : 0;
+    if (!beat) {
+      T.p = lo(f);
+      return;
+    }
+    if (last) {
+      T.p = mates ? lo(f) : lo(beat);
+      return;
+    }
+    const top = hi(f), master = 1 << top > (R3[ls] & ~f);
+    if (mates && (bp >= 11 || 1 << bp > (R3[ls] & ~f) || top - bp < 2)) {
+      T.p = lo(f);
+      return;
+    }
+    if (master || n === 2) {
+      T.p = master && !(m < 4 && ls !== m && count(R3[ls]) < 5) ? top : top > 8 || master ? top : lo(beat);
+      return;
+    }
+    T.p = lo(f);
+    return;
+  }
+  if (m < 4 && H3[o + m] && !(mates && (last || bs === m || 1 << bp > R3[ls]))) {
+    const t = H3[o + m], beat = bs === m ? t & ~((2 << bp) - 1) : t;
+    if (beat) {
+      T.suit = m;
+      T.p = lo(beat);
+      return;
+    }
+  }
+  let best = -1, low = 99;
+  for (let s = 0; s < 4; s++) {
+    const h = H3[o + s];
+    if (!h || s === m) continue;
+    const v = lo(h) * 4 + count(h);
+    if (v < low) {
+      low = v;
+      best = s;
+    }
+  }
+  if (best < 0) best = m;
+  T.suit = best;
+  T.p = lo(H3[o + best]);
+}
+function rollout(H3, R3, m, hak, turn, n, ls, bs, bp, bseat, left) {
+  let won = 0;
+  while (left > 0) {
+    policy(H3, R3, turn, m, hak, n, ls, bs, bp, bseat);
+    const s = T.suit, p = T.p, b = 1 << p;
+    H3[turn * 4 + s] &= ~b;
+    R3[s] &= ~b;
+    if (!n) {
+      ls = s;
+      bs = s;
+      bp = p;
+      bseat = turn;
+    } else if (s === bs ? p > bp : s === m) {
+      bs = s;
+      bp = p;
+      bseat = turn;
+    }
+    if (++n === 4) {
+      if (teamOf(bseat) === teamOf(hak)) won++;
+      turn = bseat;
+      n = 0;
+      left--;
+    } else turn = turn + 1 & 3;
+  }
+  return won;
+}
+function guess(v, m, unseen, voids, H3) {
+  const need = v.counts.slice();
+  need[v.me] = 0;
+  need[4] = unseen.length - need[0] - need[1] - need[2] - need[3];
+  for (let i = unseen.length - 1; i > 0; i--) {
+    const j = Math.random() * (i + 1) | 0;
+    const t = unseen[i];
+    unseen[i] = unseen[j];
+    unseen[j] = t;
+  }
+  const free = [0, 1, 2, 3].map((s) => [0, 1, 2, 3].filter((p) => p !== v.me && !voids[p * 4 + s]).length);
+  const order = unseen.slice().sort((a, b) => free[suitOf(a)] - free[suitOf(b)]), thrown = v.phase === "play";
+  H3.fill(0);
+  for (const c of v.hand) H3[v.me * 4 + suitOf(c)] |= bitOf(c, m);
+  const w = [0, 0, 0, 0, 0];
+  for (let i = 0; i < 20; i++) F[i] = Math.exp((Math.random() + Math.random() + Math.random() - 1.5) * CLUMP);
+  for (const c of order) {
+    const s = suitOf(c);
+    let sum = 0;
+    for (let p2 = 0; p2 < 5; p2++) sum += w[p2] = need[p2] <= 0 ? 0 : p2 === 4 ? need[4] * (!thrown ? 1 : s === m ? 0.03 : power(c, m) > 10 ? 0.15 : 1.5) : voids[p2 * 4 + s] ? 0 : need[p2] * F[p2 * 4 + s] * (p2 === v.hakem && s === m ? 2.2 : 1);
+    let p = 0;
+    if (sum) {
+      let r = Math.random() * sum;
+      while (p < 4 && (r -= w[p]) >= 0) p++;
+      while (!w[p]) p = (p + 4) % 5;
+    } else while (need[p] <= 0) p++;
+    H3[p * 4 + s] |= bitOf(c, m);
+    need[p]--;
+  }
+}
+function shed(H3, o, m, style) {
+  for (let k = 0; k < 4; k++) {
+    let bs = -1, bp = 0, bv = 1e9;
+    for (let s = 0; s < 4; s++) {
+      const h = H3[o + s];
+      if (!h) continue;
+      const n = count(h), p = lo(h);
+      const v = s === m ? 100 + p : p + (p === 12 ? 30 : p === 11 && n > 1 ? 14 : 0) + (m < 4 ? style === 1 ? n * 3 : style === 2 ? n * 0.4 : n * 1.6 : -n * 0.8);
+      if (v < bv) {
+        bv = v;
+        bs = s;
+        bp = p;
+      }
+    }
+    H3[o + bs] &= ~(1 << bp);
+  }
+}
+function known(v) {
+  const seen = /* @__PURE__ */ new Set([...v.hand, ...v.dropped]), voids = Array(16).fill(false);
+  for (const t of [...v.done, v.trick]) t.forEach((p, i) => {
+    seen.add(p.card);
+    const l = suitOf(t[0].card);
+    if (i && suitOf(p.card) !== l) voids[p.seat * 4 + l] = true;
+  });
+  return { unseen: Array.from({ length: 52 }, (_, i) => i).filter((c) => !seen.has(c)), voids };
+}
+var H = new Int32Array(20);
+var H2 = new Int32Array(20);
+var R = new Int32Array(4);
+var R2 = new Int32Array(4);
+var fillR = () => {
+  for (let s = 0; s < 4; s++) R[s] = H[s] | H[4 + s] | H[8 + s] | H[12 + s];
+};
+function chances(v, m, times, style = 0) {
+  const { unseen, voids } = known(v), hist = Array(15).fill(0), o = v.me * 4, w = { ...v, hakem: -1 };
+  for (let i = 0; i < times; i++) {
+    guess(w, m, unseen, voids, H);
+    if (v.phase === "bid") for (let s = 0; s < 4; s++) H[o + s] |= H[16 + s];
+    if (v.phase !== "mode") shed(H, o, m, style);
+    fillR();
+    hist[1 + rollout(H, R, m, v.me, opener(v, v.me), 0, 0, 0, 0, 0, HAND)]++;
+  }
+  for (let n = 13; n >= 0; n--) hist[n] += hist[n + 1];
+  return hist.map((x) => x / times);
+}
+var gain = (n, p) => n === 13 ? 26 * (2 * p - 1) : n * (3 * p - 2);
+function bestMode(v, modes, times, n) {
+  let out = { m: modes[0], ev: -99, n: 0 };
+  for (const m of modes) {
+    const p = chances(v, m, times);
+    for (const k of n ? [n] : legalBids(v)) {
+      if (m > 3 && k !== 13) continue;
+      const ev = gain(k, p[k]) + p[k] * 0.01;
+      if (ev > out.ev) out = { m, ev, n: k };
+    }
+  }
+  return out;
+}
+var TIMES = [24, 70, 160];
+var SAMPLES = [0, 14, 70];
+function decide(v, level) {
+  if (v.phase === "bid") {
+    const all = legalBids(v);
+    if (!all.length) return { t: "bid", n: 0 };
+    const b = bestMode(v, [0, 1, 2, 3, ...level ? [4, 5, 6] : []], TIMES[level]);
+    const rival = v.scores[1 - teamOf(v.me)], bar = rival > v.cfg.target - 16 ? -1.5 : level === 0 ? 1.5 : 0.4;
+    if (b.ev > bar) return { t: "bid", n: b.n };
+    return { t: "bid", n: mustBid(v) ? all[0] : 0 };
+  }
+  if (v.phase === "drop") {
+    let best = { ev: -99, m: 0, style: 0 };
+    for (const m2 of legalModes(v.bid)) for (const style2 of level ? [0, 1, 2] : [0]) {
+      const p = chances(v, m2, TIMES[level], style2), ev = p[v.bid] + p[Math.min(13, v.bid + 1)] * 0.1;
+      if (ev > best.ev) best = { ev, m: m2, style: style2 };
+    }
+    const { m, style } = best;
+    H.fill(0);
+    for (const c of v.hand) H[suitOf(c)] |= bitOf(c, m);
+    shed(H, 0, m, style);
+    return { t: "drop", cards: v.hand.filter((c) => !(H[suitOf(c)] & bitOf(c, m))) };
+  }
+  if (v.phase === "mode") return { t: "mode", m: bestMode(v, legalModes(v.bid), TIMES[level] * 2, v.bid).m };
+  const legal = legalCards(v.hand, v.trick);
+  return { t: "play", c: legal.length === 1 ? legal[0] : level === 0 ? easyCard(v, legal) : bestCard(v, legal, SAMPLES[level]) };
+}
+function onTable(v) {
+  const m = v.mode;
+  let ls = 0, bs = 0, bp = 0, b = 0;
+  v.trick.forEach((t, i) => {
+    const s = suitOf(t.card), p = power(t.card, m);
+    if (!i) {
+      ls = bs = s;
+      bp = p;
+      b = t.seat;
+    } else if (s === bs ? p > bp : s === m) {
+      bs = s;
+      bp = p;
+      b = t.seat;
+    }
+  });
+  return { ls, bs, bp, b };
+}
+function easyCard(v, legal) {
+  if (Math.random() < 0.22) return legal[Math.random() * legal.length | 0];
+  const { unseen, voids } = known(v);
+  guess(v, v.mode, unseen, voids, H);
+  fillR();
+  const { ls, bs, bp, b } = onTable(v);
+  policy(H, R, v.me, v.mode, v.hakem, v.trick.length, ls, bs, bp, b);
+  return cardOf(T.suit, T.p, v.mode);
+}
+function bestCard(v, legal, times) {
+  const { unseen, voids } = known(v), m = v.mode, tab = onTable(v), n = v.trick.length;
+  const ht = teamOf(v.hakem), mine = teamOf(v.me) === ht, need = v.bid - v.tricks[ht], left = HAND - v.done.length;
+  const gone = /* @__PURE__ */ new Set();
+  v.done.forEach((t) => t.forEach((p) => gone.add(p.card)));
+  const tries = legal.filter((c) => {
+    for (let p = power(c, m) - 1; p >= 0; p--) {
+      const d = cardOf(suitOf(c), p, m);
+      if (gone.has(d)) continue;
+      return !legal.includes(d);
+    }
+    return true;
+  });
+  if (tries.length === 1) return tries[0];
+  const sum = tries.map(() => 0), end = Date.now() + 260;
+  for (let k = 0; k < times && (k < 12 || Date.now() < end); k++) {
+    guess(v, m, unseen, voids, H);
+    fillR();
+    v.trick.forEach((t) => {
+      R[suitOf(t.card)] |= bitOf(t.card, m);
+    });
+    for (let i = 0; i < tries.length; i++) {
+      H2.set(H);
+      R2.set(R);
+      const s = suitOf(tries[i]), p = power(tries[i], m);
+      H2[v.me * 4 + s] &= ~(1 << p);
+      R2[s] &= ~(1 << p);
+      let { ls, bs, bp, b } = tab, won = 0, turn = v.me + 1 & 3, c = n + 1, l = left;
+      if (!n) {
+        ls = bs = s;
+        bp = p;
+        b = v.me;
+      } else if (s === bs ? p > bp : s === m) {
+        bs = s;
+        bp = p;
+        b = v.me;
+      }
+      if (c === 4) {
+        if (teamOf(b) === ht) won++;
+        turn = b;
+        c = 0;
+        l--;
+      }
+      won += rollout(H2, R2, m, v.hakem, turn, c, ls, bs, bp, b, l);
+      const val = (won >= need ? 1 : 0) + won * 0.03;
+      sum[i] += mine ? val : -val;
+    }
+  }
+  let bi = 0;
+  for (let i = 1; i < sum.length; i++) if (sum[i] > sum[bi] + 1e-9 || Math.abs(sum[i] - sum[bi]) < 1e-9 && power(tries[i], m) < power(tries[bi], m)) bi = i;
+  return tries[bi];
+}
+
+// server/src/room.ts
+var TURN = 3e4;
+var LONG = 45e3;
+var GONE = 15e3;
+var QUICK = 15e3;
+var KEEP = 30 * 6e4;
+var SHOW = { deal: 4600, bid: 1e3, redeal: 1200, hakem: 1300, pick: 1500, drop: 1e3, mode: 1600, play: 480, trick: 1300, round: 400, game: 400 };
+var newRoom = (code2, pub) => ({ code: code2, pub, host: "", cfg: { target: pub ? 52 : 104, minBid: 7, allPass: "redeal" }, seats: [null, null, null, null], bots: [1, 2, 3, 1], game: null, ready: [], deadline: 0, emptyAt: 0 });
+var clean = (s) => String(s ?? "").replace(/[\p{C}<>&"']/gu, (m) => m === "\u200C" ? m : "").trim().slice(0, 14) || "\u0645\u0647\u0645\u0648\u0646";
+var Table = class {
+  out = [];
+  r;
+  now;
+  seed;
+  constructor(r, now, seed2) {
+    this.r = r;
+    this.now = now;
+    this.seed = seed2;
+  }
+  seatOf(pid) {
+    return this.r.seats.findIndex((s) => s?.pid === pid);
+  }
+  tell(m) {
+    this.r.seats.forEach((s, i) => {
+      if (s?.on) this.out.push([i, m]);
+    });
+  }
+  active() {
+    return this.r.seats.some((s) => s?.on && !s.away);
+  }
+  /** The computer plays for an empty chair, for someone who is away, and for someone whose line is gone and whose time ran out once. */
+  auto(i) {
+    const s = this.r.seats[i];
+    return !s || s.away || !s.on && s.miss > 0;
+  }
+  info() {
+    const { code: code2, pub, cfg, seats, bots, game, deadline } = this.r;
+    seats.forEach((me, i) => {
+      if (me?.on) this.out.push([i, { t: "room", code: code2, pub, cfg, me: i, host: this.seatOf(this.r.host), started: !!game, left: !game && deadline ? deadline - this.now() : 0, seats: seats.map((s, k) => s ? { name: s.name, ava: s.ava, on: s.on, away: s.away } : { bot: bots[k] }) }]);
+    });
+  }
+  sit(i, s) {
+    this.r.seats[i] = s;
+    if (!s) {
+      const used = this.r.seats.flatMap((x, k) => x || k === i ? [] : [this.r.bots[k]]);
+      this.r.bots[i] = [1, 2, 3].find((b) => !used.includes(b)) ?? 1;
+    }
+  }
+  join(pid, name, ava) {
+    let i = this.seatOf(pid);
+    const r = this.r, a = Math.min(7, Math.max(0, Number(ava) | 0));
+    if (i < 0) {
+      i = [0, 2, 1, 3].find((k) => !r.seats[k]) ?? -1;
+      if (i < 0) return false;
+      r.seats[i] = { pid, name: clean(name), ava: a, on: true, away: false, miss: 0 };
+    } else Object.assign(r.seats[i], { name: clean(name), ava: a, on: true, away: false, miss: 0 });
+    if (this.seatOf(r.host) < 0) r.host = pid;
+    r.emptyAt = 0;
+    if (r.pub && !r.game) {
+      if (r.seats.every((s) => s)) {
+        this.info();
+        this.begin();
+        return true;
+      }
+      r.deadline ||= this.now() + QUICK;
+    }
+    this.info();
+    if (r.game) {
+      this.wake();
+      this.sync(i);
+    }
+    return true;
+  }
+  sync(i) {
+    this.out.push([i, { t: "sync", v: viewFor(this.r.game, i), left: Math.max(0, this.r.deadline - this.now()) }]);
+  }
+  /** The line broke. The chair stays theirs. */
+  drop(pid) {
+    const s = this.r.seats[this.seatOf(pid)];
+    if (!s) return;
+    s.on = false;
+    this.after();
+  }
+  leave(pid) {
+    const i = this.seatOf(pid);
+    if (i < 0) return;
+    this.sit(i, null);
+    this.after();
+  }
+  after() {
+    const r = this.r, left = r.seats.find((s) => s?.on);
+    if (!left) {
+      r.emptyAt = this.now();
+      r.deadline = 0;
+      return;
+    }
+    if (!r.seats[this.seatOf(r.host)]?.on) r.host = left.pid;
+    this.info();
+    if (!r.game) return;
+    if (!this.active()) {
+      r.deadline = 0;
+      return;
+    }
+    if (r.game.phase === "roundEnd" || r.game.phase === "gameEnd") return this.count();
+    if (!r.seats[r.game.turn]) this.run([]);
+    else if (!r.seats[r.game.turn].on) r.deadline = Math.min(r.deadline || Infinity, this.now() + GONE);
+  }
+  move(pid, to) {
+    const i = this.seatOf(pid), r = this.r;
+    if (i < 0 || r.game || r.pub || !(to in r.seats) || r.seats[to]) return;
+    const s = r.seats[i];
+    this.sit(i, null);
+    this.sit(to, s);
+    this.info();
+  }
+  setup(pid, c) {
+    const r = this.r;
+    if (r.game || r.pub || pid !== r.host || !c) return;
+    if ([31, 52, 104].includes(c.target)) r.cfg.target = c.target;
+    if ([5, 6, 7].includes(c.minBid)) r.cfg.minBid = c.minBid;
+    this.info();
+  }
+  start(pid) {
+    if (!this.r.game && !this.r.pub && pid === this.r.host) this.begin();
+  }
+  begin() {
+    const r = this.r;
+    r.game = newGame(this.seed(), r.cfg);
+    r.ready = [];
+    r.seats.forEach((s) => s && (s.miss = 0));
+    this.info();
+    this.run([this.step([{ t: "deal", dealer: r.game.dealer }])]);
+  }
+  say(pid, n) {
+    const i = this.seatOf(pid);
+    if (i >= 0 && Number.isInteger(n) && n >= 0 && n < 40) this.tell({ t: "say", seat: i, n });
+  }
+  back(pid) {
+    const s = this.r.seats[this.seatOf(pid)];
+    if (!s) return;
+    const was = s.away;
+    s.away = false;
+    s.miss = 0;
+    if (was) this.info();
+    this.wake();
+  }
+  /** Goes on after a time when nobody was there. */
+  wake() {
+    const g = this.r.game;
+    if (g && !this.r.deadline) g.phase === "roundEnd" || g.phase === "gameEnd" ? this.r.deadline = this.now() + 2e4 : this.run([]);
+  }
+  act(pid, a) {
+    const i = this.seatOf(pid), r = this.r, g = r.game;
+    if (i < 0 || !g || !a) return;
+    const s = r.seats[i];
+    if (s.away) this.back(pid);
+    if (a.t === "next") {
+      if (g.phase === "roundEnd" || g.phase === "gameEnd") {
+        r.ready[i] = true;
+        this.count();
+      }
+      return;
+    }
+    const ok = (() => {
+      try {
+        return allowed(g, i, a);
+      } catch {
+        return false;
+      }
+    })();
+    if (!ok) return this.sync(i);
+    s.miss = 0;
+    this.run([this.step(apply(g, i, a))]);
+  }
+  count() {
+    if (this.r.seats.every((s, i) => !s?.on || s.away || this.r.ready[i])) this.next();
+  }
+  next() {
+    const r = this.r, g = r.game;
+    r.ready = [];
+    if (g.phase === "gameEnd") return this.begin();
+    this.run([this.step(apply(g, 0, { t: "next" }))]);
+  }
+  step(e) {
+    return { e, v: this.r.seats.map((s, i) => s?.on ? viewFor(this.r.game, i) : null) };
+  }
+  /** Lets the computer players act until it is a person's turn, and tells everybody at once. The phones show it one by one. */
+  run(steps) {
+    const r = this.r, g = r.game, busy = () => g.phase !== "roundEnd" && g.phase !== "gameEnd";
+    for (let k = 0; k < 80 && busy() && this.active() && this.auto(g.turn); k++) steps.push(this.step(apply(g, g.turn, decide(viewFor(g, g.turn), 1))));
+    const show = steps.reduce((n, s2) => n + s2.e.reduce((m, e) => m + SHOW[e.t], 0), 0) * 1.25, s = r.seats[g.turn];
+    const left = !this.active() ? 0 : show + (g.phase === "gameEnd" ? 45e3 : g.phase === "roundEnd" ? 2e4 : s && !s.on ? GONE : g.phase === "play" ? TURN : LONG);
+    r.deadline = left && this.now() + left;
+    if (!busy()) r.ready = [];
+    if (steps.length) r.seats.forEach((x, i) => {
+      if (x?.on) this.out.push([i, { t: "ev", s: steps.filter((q) => q.v[i]).map((q) => ({ e: q.e, v: q.v[i] })), left }]);
+    });
+  }
+  /** Called when the clock has run out. */
+  tick() {
+    const r = this.r, g = r.game;
+    if (!r.deadline || this.now() < r.deadline - 50) return;
+    if (!g) return r.seats.some((s2) => s2?.on) ? this.begin() : void (r.deadline = 0);
+    if (g.phase === "roundEnd") return this.next();
+    if (g.phase === "gameEnd") {
+      r.game = null;
+      r.deadline = r.pub ? this.now() + QUICK : 0;
+      r.seats.forEach((s2, i) => {
+        if (s2 && !s2.on) this.sit(i, null);
+      });
+      return this.info();
+    }
+    const s = r.seats[g.turn];
+    if (s) {
+      s.miss++;
+      if (s.on && s.miss > 1) {
+        s.away = true;
+        this.info();
+      }
+    }
+    if (!this.active()) {
+      r.deadline = 0;
+      return;
+    }
+    this.run([this.step(apply(g, g.turn, decide(viewFor(g, g.turn), 1)))]);
+  }
+};
+
+// server/src/index.ts
+var LETTERS = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+var code = () => Array.from(crypto.getRandomValues(new Uint8Array(5)), (b) => LETTERS[b % 24]).join("");
+var seed = () => crypto.getRandomValues(new Int32Array(1))[0];
+var TableObject = class extends DurableObject {
+  room = null;
+  alarmAt = 0;
+  hits = /* @__PURE__ */ new Map();
+  constructor(ctx, env) {
+    super(ctx, env);
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+    ctx.blockConcurrencyWhile(async () => {
+      this.room = await ctx.storage.get("room") ?? null;
+      this.alarmAt = await ctx.storage.getAlarm() ?? 0;
+    });
+  }
+  /** Opens the table under this code. False when the code is taken. */
+  async open(c, pub) {
+    if (this.room) return false;
+    this.room = { ...newRoom(c, pub), emptyAt: Date.now() };
+    await this.save();
+    return true;
+  }
+  async fetch() {
+    const { 0: a, 1: b } = new WebSocketPair();
+    this.ctx.acceptWebSocket(b);
+    return new Response(null, { status: 101, webSocket: a });
+  }
+  pid = (ws) => ws.deserializeAttachment()?.pid ?? "";
+  async use(f) {
+    if (!this.room) return;
+    const t = new Table(this.room, Date.now, seed);
+    f(t);
+    const by = new Map(this.ctx.getWebSockets().map((w) => [this.pid(w), w]));
+    for (const [i, m] of t.out) {
+      const w = by.get(this.room.seats[i]?.pid ?? "-");
+      try {
+        w?.send(JSON.stringify(m));
+      } catch {
+      }
+    }
+    await this.save();
+  }
+  async save() {
+    const r = this.room, at = r.deadline || (r.emptyAt ? r.emptyAt + KEEP : 0);
+    await this.ctx.storage.put("room", r);
+    if (at && (!this.alarmAt || this.alarmAt > at || this.alarmAt < Date.now())) {
+      this.alarmAt = at;
+      await this.ctx.storage.setAlarm(at);
+    }
+  }
+  async alarm() {
+    this.alarmAt = 0;
+    const r = this.room;
+    if (!r) return;
+    if (r.emptyAt && Date.now() >= r.emptyAt + KEEP - 100) {
+      this.room = null;
+      await this.ctx.storage.deleteAll();
+      return;
+    }
+    await this.use((t) => t.tick());
+  }
+  async webSocketMessage(ws, raw) {
+    if (typeof raw !== "string" || raw.length > 600) return;
+    const now = Date.now(), h = this.hits.get(ws) ?? [now, 0];
+    if (now - h[0] > 5e3) {
+      h[0] = now;
+      h[1] = 0;
+    }
+    this.hits.set(ws, h);
+    if (++h[1] > 40) return ws.close(4008, "slow down");
+    let m;
+    try {
+      m = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    if (!m || typeof m !== "object") return;
+    if (m.t === "hi") {
+      if (!this.room) return ws.close(4404, "no table");
+      if (typeof m.id !== "string" || !/^[\w-]{16,40}$/.test(m.id)) return ws.close(4400, "bad id");
+      for (const o of this.ctx.getWebSockets()) if (o !== ws && this.pid(o) === m.id) {
+        o.serializeAttachment({});
+        o.close(4001, "elsewhere");
+      }
+      ws.serializeAttachment({ pid: m.id });
+      let ok = true;
+      await this.use((t) => {
+        ok = t.join(m.id, m.name, m.ava);
+      });
+      if (!ok) {
+        ws.serializeAttachment({});
+        ws.close(4409, "full");
+      }
+      return;
+    }
+    const p = this.pid(ws);
+    if (!p) return;
+    await this.use((t) => {
+      if (m.t === "act") t.act(p, m.a);
+      else if (m.t === "next") t.act(p, { t: "next" });
+      else if (m.t === "seat") t.move(p, m.to);
+      else if (m.t === "cfg") t.setup(p, m.c);
+      else if (m.t === "start") t.start(p);
+      else if (m.t === "say") t.say(p, m.n);
+      else if (m.t === "back") t.back(p);
+      else if (m.t === "leave") {
+        t.leave(p);
+        ws.serializeAttachment({});
+      }
+    });
+    if (m.t === "leave") ws.close(1e3, "bye");
+  }
+  async webSocketClose(ws) {
+    this.hits.delete(ws);
+    const p = this.pid(ws);
+    if (p) {
+      ws.serializeAttachment({});
+      await this.use((t) => t.drop(p));
+    }
+    try {
+      ws.close();
+    } catch {
+    }
+  }
+  async webSocketError(ws) {
+    await this.webSocketClose(ws);
+  }
+};
+var LobbyObject = class extends DurableObject {
+  async quick(not) {
+    const o = await this.ctx.storage.get("open");
+    if (o && o.code !== not && o.n < 4 && Date.now() < o.until) {
+      o.n++;
+      await this.ctx.storage.put("open", o);
+      return o.code;
+    }
+    const c = await openTable(this.env, true);
+    await this.ctx.storage.put("open", { code: c, n: 1, until: Date.now() + 5 * 6e4 });
+    return c;
+  }
+};
+async function openTable(env, pub) {
+  for (; ; ) {
+    const c = code();
+    if (await env.TABLE.get(env.TABLE.idFromName(c)).open(c, pub)) return c;
+  }
+}
+var index_default = {
+  async fetch(req, env) {
+    const u = new URL(req.url), o = req.headers.get("Origin") ?? "", ok = (env.ORIGINS ?? "").split(",").includes(o) || /^(https?|capacitor):\/\/localhost(:\d+)?$/.test(o), cors = { "Access-Control-Allow-Origin": ok ? o : "null", "Access-Control-Allow-Methods": "POST", Vary: "Origin" };
+    if (req.method === "OPTIONS") return new Response(null, { headers: cors });
+    if (u.pathname === "/") return new Response("Qafoon server is up.");
+    if (!ok) return new Response("not here", { status: 403 });
+    if (req.method === "POST" && u.pathname === "/new") return Response.json({ code: await openTable(env, false) }, { headers: cors });
+    if (req.method === "POST" && u.pathname === "/quick") return Response.json({ code: await env.LOBBY.get(env.LOBBY.idFromName("one")).quick(u.searchParams.get("not") ?? "") }, { headers: cors });
+    const m = u.pathname.match(/^\/table\/([A-Z]{5})$/);
+    if (m && req.headers.get("Upgrade") === "websocket") return env.TABLE.get(env.TABLE.idFromName(m[1])).fetch(req);
+    return new Response("nothing here", { status: 404, headers: cors });
+  }
+};
+export {
+  LobbyObject,
+  TableObject,
+  index_default as default
+};
