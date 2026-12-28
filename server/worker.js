@@ -90,7 +90,7 @@ function deal(s, pack) {
   }
   Object.assign(s, { phase: "bid", bids: [null, null, null, null], hakem: -1, bid: 0, mode: -1, trick: [], done: [], tricks: [0, 0], turn: s.dealer });
 }
-var opener = (v, hakem) => v.log.length ? v.dealer : hakem;
+var opener = (v, hakem, bid) => v.log.length && bid !== 13 ? v.dealer : hakem;
 var nextLead = (lead, scores) => scores[1 - teamOf(lead)] > scores[teamOf(lead)] ? (lead + 1) % 4 : lead;
 function newGame(seed2, cfg = {}) {
   const s = { v: 2, cfg: { ...DEFAULTS, ...cfg }, rng: seed2 | 0, scores: [0, 0], log: [] };
@@ -149,7 +149,7 @@ function apply(s, seat, a) {
   } else if (a.t === "mode") {
     s.mode = a.m;
     s.phase = "play";
-    s.turn = opener(s, seat);
+    s.turn = opener(s, seat, s.bid);
     ev.push({ t: "mode", seat, m: a.m });
   } else {
     const h = s.hands[seat];
@@ -248,16 +248,12 @@ function policy(H3, R3, seat, m, hak, n, ls, bs, bp, bseat) {
       T.p = mates ? lo(f) : lo(beat);
       return;
     }
-    const top = hi(f), master = 1 << top > (R3[ls] & ~f);
-    if (mates && (bp >= 11 || 1 << bp > (R3[ls] & ~f) || top - bp < 2)) {
-      T.p = lo(f);
+    const top = hi(f), out = R3[ls] & ~f;
+    if (n === 2) {
+      T.p = mates && !(out & (1 << top) - 1 & ~((2 << bp) - 1)) ? lo(f) : top;
       return;
     }
-    if (master || n === 2) {
-      T.p = master && !(m < 4 && ls !== m && count(R3[ls]) < 5) ? top : top > 8 || master ? top : lo(beat);
-      return;
-    }
-    T.p = lo(f);
+    T.p = 1 << top > out ? top : lo(f);
     return;
   }
   if (m < 4 && H3[o + m] && !(mates && (last || bs === m || 1 << bp > R3[ls]))) {
@@ -371,14 +367,14 @@ var R2 = new Int32Array(4);
 var fillR = () => {
   for (let s = 0; s < 4; s++) R[s] = H[s] | H[4 + s] | H[8 + s] | H[12 + s];
 };
-function chances(v, m, times, style = 0) {
+function chances(v, m, times, style = 0, bid = v.bid) {
   const { unseen, voids } = known(v), hist = Array(15).fill(0), o = v.me * 4, w = { ...v, hakem: -1 };
   for (let i = 0; i < times; i++) {
     guess(w, m, unseen, voids, H);
     if (v.phase === "bid") for (let s = 0; s < 4; s++) H[o + s] |= H[16 + s];
     if (v.phase !== "mode") shed(H, o, m, style);
     fillR();
-    hist[1 + rollout(H, R, m, v.me, opener(v, v.me), 0, 0, 0, 0, 0, HAND)]++;
+    hist[1 + rollout(H, R, m, v.me, opener(v, v.me, bid), 0, 0, 0, 0, 0, HAND)]++;
   }
   for (let n = 13; n >= 0; n--) hist[n] += hist[n + 1];
   return hist.map((x) => x / times);
@@ -387,7 +383,8 @@ var gain = (n, p) => n === 13 ? 26 * (2 * p - 1) : n * (3 * p - 2);
 function bestMode(v, modes, times, n) {
   let out = { m: modes[0], ev: -99, n: 0 };
   for (const m of modes) {
-    const p = chances(v, m, times);
+    const p = chances(v, m, times, 0, n ?? (m > 3 ? 13 : 0));
+    if (!n && m < 4 && v.log.length && v.dealer !== v.me && p[11] > 0.1) p[13] = chances(v, m, times, 0, 13)[13];
     for (const k of n ? [n] : legalBids(v)) {
       if (m > 3 && k !== 13) continue;
       const ev = gain(k, p[k]) + p[k] * 0.01;
@@ -420,7 +417,7 @@ function decide(v, level) {
     return { t: "drop", cards: v.hand.filter((c) => !(H[suitOf(c)] & bitOf(c, m))) };
   }
   if (v.phase === "mode") return { t: "mode", m: bestMode(v, legalModes(v.bid), TIMES[level] * 2, v.bid).m };
-  const legal = legalCards(v.hand, v.trick);
+  const legal = sensible(v);
   return { t: "play", c: legal.length === 1 ? legal[0] : level === 0 ? easyCard(v, legal) : bestCard(v, legal, SAMPLES[level]) };
 }
 function onTable(v) {
@@ -440,6 +437,24 @@ function onTable(v) {
   });
   return { ls, bs, bp, b };
 }
+function sensible(v) {
+  const legal = legalCards(v.hand, v.trick), n = v.trick.length, m = v.mode;
+  if (!n || legal.length < 2) return legal;
+  const { ls, bs, bp, b } = onTable(v), up = (x) => x.slice().sort((p, q) => power(p, m) - power(q, m)), mates = teamOf(b) === teamOf(v.me), { unseen, voids } = known(v);
+  const nextVoid = n < 3 && voids[(v.me + 1 & 3) * 4 + ls];
+  const between = (lo2, hi2) => unseen.some((c) => suitOf(c) === ls && power(c, m) > lo2 && power(c, m) < hi2);
+  if (suitOf(legal[0]) === ls) {
+    const f = up(legal), beat = bs === ls ? f.filter((c) => power(c, m) > bp) : [], top = f[f.length - 1];
+    if (!beat.length || n === 3 && mates) return [f[0]];
+    if (n === 3) return [beat[0]];
+    if (n === 2) return mates && (nextVoid || !between(bp, power(top, m))) ? [f[0]] : [nextVoid ? beat[0] : top];
+    return [.../* @__PURE__ */ new Set([f[0], beat[0], top])];
+  }
+  const trumps = m < 4 ? up(legal.filter((c) => suitOf(c) === m)) : [], cut = trumps.filter((c) => bs !== m || power(c, m) > bp)[0];
+  const small = [0, 1, 2, 3].filter((s) => s !== m).map((s) => up(legal.filter((c) => suitOf(c) === s))[0]).filter((c) => c !== void 0), away = small.length ? small : [trumps[0]];
+  if (cut === void 0 || mates && (n === 3 || bs === m || !nextVoid && !between(bp, 13))) return away;
+  return n === 3 ? [cut] : [.../* @__PURE__ */ new Set([cut, ...away])];
+}
 function easyCard(v, legal) {
   if (Math.random() < 0.22) return legal[Math.random() * legal.length | 0];
   const { unseen, voids } = known(v);
@@ -447,7 +462,8 @@ function easyCard(v, legal) {
   fillR();
   const { ls, bs, bp, b } = onTable(v);
   policy(H, R, v.me, v.mode, v.hakem, v.trick.length, ls, bs, bp, b);
-  return cardOf(T.suit, T.p, v.mode);
+  const c = cardOf(T.suit, T.p, v.mode);
+  return legal.includes(c) ? c : legal[0];
 }
 function bestCard(v, legal, times) {
   const { unseen, voids } = known(v), m = v.mode, tab = onTable(v), n = v.trick.length;
