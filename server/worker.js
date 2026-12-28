@@ -810,12 +810,13 @@ var Table = class {
     this.info();
     if (r.game) {
       this.wake();
+      if (r.deadline && r.game.turn === i) r.deadline = Math.max(r.deadline, this.now() + 12e3);
       this.sync(i);
     }
     return true;
   }
-  sync(i) {
-    this.out.push([i, { t: "sync", v: viewFor(this.r.game, i), left: Math.max(0, this.r.deadline - this.now()) }]);
+  sync(i, no = false) {
+    this.out.push([i, { t: "sync", q: this.r.q ?? 0, no, v: viewFor(this.r.game, i), left: Math.max(0, this.r.deadline - this.now()) }]);
   }
   /** The line broke. The chair stays theirs. */
   drop(pid) {
@@ -892,26 +893,27 @@ var Table = class {
     const g = this.r.game;
     if (g && !this.r.deadline) g.phase === "roundEnd" || g.phase === "gameEnd" ? this.r.deadline = this.now() + 2e4 : this.run([]);
   }
-  act(pid, a) {
+  act(pid, a, q) {
     const i = this.seatOf(pid), r = this.r, g = r.game;
     if (i < 0 || !g || !a) return;
     const s = r.seats[i];
     if (s.away) this.back(pid);
+    const old = q !== void 0 && q !== (r.q ?? 0);
     if (a.t === "next") {
-      if (g.phase === "roundEnd" || g.phase === "gameEnd") {
+      if (!old && (g.phase === "roundEnd" || g.phase === "gameEnd")) {
         r.ready[i] = true;
         this.count();
       }
       return;
     }
-    const ok = (() => {
+    const ok = !old && (() => {
       try {
         return allowed(g, i, a);
       } catch {
         return false;
       }
     })();
-    if (!ok) return this.sync(i);
+    if (!ok) return this.sync(i, true);
     s.miss = 0;
     this.run([this.step(apply(g, i, a))]);
   }
@@ -925,6 +927,7 @@ var Table = class {
     this.run([this.step(apply(g, 0, { t: "next" }))]);
   }
   step(e) {
+    this.r.q = (this.r.q ?? 0) + 1;
     return { e, v: this.r.seats.map((s, i) => s?.on ? viewFor(this.r.game, i) : null) };
   }
   /** Lets the computer players act until it is a person's turn, and tells everybody at once. The phones show it one by one. */
@@ -936,7 +939,7 @@ var Table = class {
     r.deadline = left && this.now() + left;
     if (!busy()) r.ready = [];
     if (steps.length) r.seats.forEach((x, i) => {
-      if (x?.on) this.out.push([i, { t: "ev", s: steps.filter((q) => q.v[i]).map((q) => ({ e: q.e, v: q.v[i] })), left }]);
+      if (x?.on) this.out.push([i, { t: "ev", s: steps.filter((q) => q.v[i]).map((q) => ({ e: q.e, v: q.v[i] })), left, q: r.q }]);
     });
   }
   /** Called when the clock has run out. */
@@ -998,6 +1001,7 @@ var TableObject = class extends DurableObject {
     return new Response(null, { status: 101, webSocket: a });
   }
   pid = (ws) => ws.deserializeAttachment()?.pid ?? "";
+  last = (ws) => Math.max(this.ctx.getWebSocketAutoResponseTimestamp(ws)?.getTime() ?? 0, ws.deserializeAttachment()?.at ?? 0);
   async use(f) {
     if (!this.room) return;
     const t = new Table(this.room, Date.now, seed);
@@ -1029,7 +1033,20 @@ var TableObject = class extends DurableObject {
       await this.ctx.storage.deleteAll();
       return;
     }
-    await this.use((t) => t.tick());
+    await this.use((t) => {
+      for (const w of this.ctx.getWebSockets()) {
+        const p = this.pid(w);
+        if (p && Date.now() - this.last(w) > 35e3) {
+          w.serializeAttachment({});
+          try {
+            w.close(4002, "silent");
+          } catch {
+          }
+          t.drop(p);
+        }
+      }
+      t.tick();
+    });
   }
   async webSocketMessage(ws, raw) {
     if (typeof raw !== "string" || raw.length > 600) return;
@@ -1054,7 +1071,7 @@ var TableObject = class extends DurableObject {
         o.serializeAttachment({});
         o.close(4001, "elsewhere");
       }
-      ws.serializeAttachment({ pid: m.id });
+      ws.serializeAttachment({ pid: m.id, at: now });
       let ok = true;
       await this.use((t) => {
         ok = t.join(m.id, m.name, m.ava);
@@ -1068,8 +1085,8 @@ var TableObject = class extends DurableObject {
     const p = this.pid(ws);
     if (!p) return;
     await this.use((t) => {
-      if (m.t === "act") t.act(p, m.a);
-      else if (m.t === "next") t.act(p, { t: "next" });
+      if (m.t === "act") t.act(p, m.a, m.q);
+      else if (m.t === "next") t.act(p, { t: "next" }, m.q);
       else if (m.t === "seat") t.move(p, m.to);
       else if (m.t === "cfg") t.setup(p, m.c);
       else if (m.t === "start") t.start(p);
@@ -1080,6 +1097,10 @@ var TableObject = class extends DurableObject {
         ws.serializeAttachment({});
       }
     });
+    if (m.t !== "leave" && m.t !== "say") try {
+      ws.send('{"t":"ok"}');
+    } catch {
+    }
     if (m.t === "leave") ws.close(1e3, "bye");
   }
   async webSocketClose(ws) {
@@ -1114,7 +1135,7 @@ var LobbyObject = class extends DurableObject {
 async function openTable(env, pub) {
   for (; ; ) {
     const c = code();
-    if (await env.TABLE.get(env.TABLE.idFromName(c)).open(c, pub)) return c;
+    if (await env.TABLE.get(env.TABLE.idFromName(c), { locationHint: "weur" }).open(c, pub)) return c;
   }
 }
 var index_default = {
