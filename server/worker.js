@@ -36,6 +36,54 @@ var legalBids = (v) => {
 };
 var mustBid = (v) => v.cfg.allPass === "dealer" && v.bids.filter((b) => b === 0).length === 3;
 var legalModes = (bid) => bid === 13 ? [0, 1, 2, 3, 4, 5, 6] : [0, 1, 2, 3];
+var legalRaises = (v) => {
+  const out = [];
+  if (v.phase !== "play" || v.turn !== v.hakem || v.raisedAt === v.done.length) return out;
+  for (let n = v.bid + 1; n <= 13 - v.tricks[1 - teamOf(v.hakem)]; n++) out.push(n);
+  return out;
+};
+var mayClaim = (v, seat, left) => v.phase === "play" && v.turn === seat && !v.trick.length && left > 1;
+function holds(mine, others, m) {
+  const of = (h, s) => h.filter((c) => suitOf(c) === s).map((c) => power(c, m)).sort((a, b) => b - a), trumps = m < 4 ? of(mine, m).length : 0;
+  for (let s = 0; s < 4; s++) {
+    const my = of(mine, s);
+    for (const o of others) {
+      const h = of(o.cards, s), len = Math.min(h.length, o.max);
+      if (s === m && !o.mate && len > trumps) return false;
+      if (s === m && !o.mate && !trumps && len) return false;
+      const k = Math.min(my.length, len);
+      if (!k) continue;
+      if (o.mate) {
+        const low = h.slice().reverse();
+        for (let i = 0; i < k; i++) if (low[i] > my[k - 1 - i]) return false;
+      } else if (my[k - 1] < h[0]) return false;
+    }
+  }
+  return true;
+}
+function takesAll(hands, seat, m) {
+  if (holds(hands[seat], [1, 2, 3].map((k) => (seat + k) % 4).map((p) => ({ cards: hands[p], max: 13, mate: teamOf(p) === teamOf(seat) })), m)) return true;
+  if (hands[seat].length > 5) return false;
+  const us = teamOf(seat), H3 = hands.map((h) => h.slice()), w = (c) => power(c, m) + (suitOf(c) === m ? 20 : 0);
+  const win = (p, t) => {
+    if (t.length === 4) {
+      const q = winnerOf(t, m);
+      return teamOf(q) === us && (!H3[q].length || win(q, []));
+    }
+    const ours = teamOf(p) === us, l = legalCards(H3[p], t).sort((a, b) => w(b) - w(a));
+    for (const c of l) {
+      const i = H3[p].indexOf(c);
+      H3[p].splice(i, 1);
+      t.push({ seat: p, card: c });
+      const r = win((p + 1) % 4, t);
+      t.pop();
+      H3[p].splice(i, 0, c);
+      if (r === ours) return r;
+    }
+    return !ours;
+  };
+  return win(seat, []);
+}
 function rand(s) {
   s.rng = s.rng + 1831565813 | 0;
   let t = Math.imul(s.rng ^ s.rng >>> 15, 1 | s.rng);
@@ -88,7 +136,7 @@ function deal(s, pack) {
       break;
     }
   }
-  Object.assign(s, { phase: "bid", bids: [null, null, null, null], hakem: -1, bid: 0, mode: -1, trick: [], done: [], tricks: [0, 0], turn: s.dealer });
+  Object.assign(s, { phase: "bid", bids: [null, null, null, null], hakem: -1, bid: 0, mode: -1, trick: [], done: [], tricks: [0, 0], turn: s.dealer, raise: null, raisedAt: -1, raises: 0 });
 }
 var opener = (v, hakem, bid) => v.log.length && bid !== 13 ? v.dealer : hakem;
 var nextLead = (lead, scores) => scores[1 - teamOf(lead)] > scores[teamOf(lead)] ? (lead + 1) % 4 : lead;
@@ -111,7 +159,21 @@ function allowed(s, seat, a) {
   if (a.t === "bid") return s.phase === "bid" && (a.n === 0 ? !mustBid(s) : legalBids(s).includes(a.n));
   if (a.t === "drop") return s.phase === "drop" && a.cards.length === GROUND && new Set(a.cards).size === GROUND && a.cards.every((c) => s.hands[seat].includes(c));
   if (a.t === "mode") return s.phase === "mode" && legalModes(s.bid).includes(a.m);
-  return s.phase === "play" && legalCards(s.hands[seat], s.trick).includes(a.c);
+  if (a.t === "raise") return seat === s.hakem && legalRaises(s).includes(a.n);
+  if (a.t === "answer") return s.phase === "raise" && typeof a.yes === "boolean";
+  if (a.t === "claim") return mayClaim(s, seat, s.hands[seat].length);
+  return a.t === "play" && s.phase === "play" && legalCards(s.hands[seat], s.trick).includes(a.c);
+}
+function finish(s, ev, how) {
+  const r = how === "fold" ? { hakem: s.hakem, bid: s.bid, mode: s.mode, tricks: [...s.tricks], made: true, team: teamOf(s.hakem), pts: s.bid } : scoreRound(s.hakem, s.bid, s.mode, s.tricks);
+  if (how) r.how = how;
+  s.scores[r.team] += r.pts;
+  s.log.push(r);
+  ev.push({ t: "round", log: r });
+  if (s.scores[r.team] >= s.cfg.target) {
+    s.phase = "gameEnd";
+    ev.push({ t: "game", team: r.team });
+  } else s.phase = "roundEnd";
 }
 function apply(s, seat, a) {
   if (!allowed(s, seat, a)) throw new Error("illegal " + JSON.stringify(a) + " by " + seat);
@@ -151,6 +213,33 @@ function apply(s, seat, a) {
     s.phase = "play";
     s.turn = opener(s, seat, s.bid);
     ev.push({ t: "mode", seat, m: a.m });
+  } else if (a.t === "raise") {
+    s.raise = { n: a.n, asked: 0 };
+    s.raisedAt = s.done.length;
+    s.raises = (s.raises ?? 0) + 1;
+    s.phase = "raise";
+    s.turn = (seat + 1) % 4;
+    ev.push({ t: "raise", seat, n: a.n });
+  } else if (a.t === "answer") {
+    const last = s.raise.asked === 1, n = s.raise.n;
+    ev.push({ t: "answer", seat, yes: a.yes, bid: a.yes ? n : s.bid, done: last || !a.yes });
+    if (!a.yes) {
+      s.raise = null;
+      finish(s, ev, "fold");
+    } else if (last) {
+      s.raise = null;
+      s.bid = n;
+      s.phase = "play";
+      s.turn = s.hakem;
+    } else {
+      s.raise.asked = 1;
+      s.turn = (seat + 2) % 4;
+    }
+  } else if (a.t === "claim") {
+    const ok = takesAll(s.hands, seat, s.mode);
+    ev.push({ t: "claim", seat, ok, cards: s.hands[seat].slice() });
+    s.tricks[ok ? teamOf(seat) : 1 - teamOf(seat)] += s.hands[seat].length;
+    finish(s, ev, "claim");
   } else {
     const h = s.hands[seat];
     h.splice(h.indexOf(a.c), 1);
@@ -167,14 +256,7 @@ function apply(s, seat, a) {
       s.turn = w;
       const t = teamOf(s.hakem);
       if (s.tricks[t] >= s.bid || s.tricks[1 - t] > 13 - s.bid) {
-        const r = scoreRound(s.hakem, s.bid, s.mode, s.tricks);
-        s.scores[r.team] += r.pts;
-        s.log.push(r);
-        ev.push({ t: "round", log: r });
-        if (s.scores[r.team] >= s.cfg.target) {
-          s.phase = "gameEnd";
-          ev.push({ t: "game", team: r.team });
-        } else s.phase = "roundEnd";
+        finish(s, ev);
       }
     }
   }
@@ -315,7 +397,7 @@ function guess(v, m, unseen, voids, H3) {
     unseen[j] = t;
   }
   const free = [0, 1, 2, 3].map((s) => [0, 1, 2, 3].filter((p) => p !== v.me && !voids[p * 4 + s]).length);
-  const order = unseen.slice().sort((a, b) => free[suitOf(a)] - free[suitOf(b)]), thrown = v.phase === "play";
+  const order = unseen.slice().sort((a, b) => free[suitOf(a)] - free[suitOf(b)]), thrown = v.phase === "play" || v.phase === "raise";
   H3.fill(0);
   for (const c of v.hand) H3[v.me * 4 + suitOf(c)] |= bitOf(c, m);
   const w = [0, 0, 0, 0, 0];
@@ -417,8 +499,40 @@ function decide(v, level) {
     return { t: "drop", cards: v.hand.filter((c) => !(H[suitOf(c)] & bitOf(c, m))) };
   }
   if (v.phase === "mode") return { t: "mode", m: bestMode(v, legalModes(v.bid), TIMES[level] * 2, v.bid).m };
+  if (v.phase === "raise") {
+    const n = v.raise.n, b = v.bid, ht = teamOf(v.hakem), p = odds(v, [30, 70, 140][level])[n], q = p + (1 - p) * 0.3, bar = n === 13 ? (26 + b) / 52 : (2 * n + b) / (3 * n);
+    if (v.scores[ht] + b >= v.cfg.target) return { t: "answer", yes: p < 0.995 };
+    return { t: "answer", yes: q < bar - Math.random() * [0.25, 0.15, 0.08][level] };
+  }
   const legal = sensible(v);
   return { t: "play", c: legal.length === 1 ? legal[0] : level === 0 ? easyCard(v, legal) : bestCard(v, legal, SAMPLES[level]) };
+}
+function odds(v, times) {
+  const { unseen, voids } = known(v), m = v.mode, t = onTable(v), ht = teamOf(v.hakem), n = v.trick.length, hist = Array(15).fill(0);
+  for (let i = 0; i < times; i++) {
+    guess(v, m, unseen, voids, H);
+    fillR();
+    v.trick.forEach((c) => {
+      R[suitOf(c.card)] |= bitOf(c.card, m);
+    });
+    hist[v.tricks[ht] + rollout(H, R, m, v.hakem, v.phase === "raise" ? v.hakem : v.turn, n, t.ls, t.bs, t.bp, t.b, HAND - v.done.length)]++;
+  }
+  for (let k = 13; k >= 0; k--) hist[k] += hist[k + 1];
+  return hist.map((x) => x / times);
+}
+function think(v, level) {
+  if (v.phase === "play" && mayClaim(v, v.me, v.hand.length)) {
+    const { unseen, voids } = known(v);
+    const others = [1, 2, 3].map((k) => (v.me + k) % 4).map((p) => ({ cards: unseen.filter((c) => !voids[p * 4 + suitOf(c)]), max: v.counts[p], mate: false }));
+    if (holds(v.hand, others, v.mode)) return { t: "claim" };
+  }
+  const more = v.me === v.hakem && !v.raises ? legalRaises(v) : [];
+  if (more.length) {
+    const p = odds(v, [24, 60, 120][level]), sure = more.filter((n) => p[n] >= 0.88).at(-1);
+    if (sure && Math.random() < 0.09) return { t: "raise", n: sure };
+    if (p[v.bid] < 0.4 && Math.random() < [0.03, 0.06, 0.08][level]) return { t: "raise", n: more[Math.random() < 0.3 && more.length > 1 ? 1 : 0] };
+  }
+  return decide(v, level);
 }
 function onTable(v) {
   const m = v.mode;
@@ -524,7 +638,7 @@ var LONG = 45e3;
 var GONE = 15e3;
 var QUICK = 15e3;
 var KEEP = 30 * 6e4;
-var SHOW = { deal: 4600, bid: 1e3, redeal: 1200, hakem: 1300, pick: 1500, drop: 1e3, mode: 1600, play: 480, trick: 1300, round: 400, game: 400 };
+var SHOW = { deal: 4600, bid: 1e3, redeal: 1200, hakem: 1300, pick: 1500, drop: 1e3, mode: 1600, play: 480, trick: 1300, raise: 2400, answer: 1900, claim: 3200, round: 400, game: 400 };
 var newRoom = (code2, pub) => ({ code: code2, pub, host: "", cfg: { target: pub ? 52 : 104, minBid: 7, allPass: "redeal" }, seats: [null, null, null, null], bots: [1, 2, 3, 1], game: null, ready: [], deadline: 0, emptyAt: 0 });
 var clean = (s) => String(s ?? "").replace(/[\p{C}<>&"']/gu, (m) => m === "\u200C" ? m : "").trim().slice(0, 14) || "\u0645\u0647\u0645\u0648\u0646";
 var Table = class {
@@ -707,7 +821,7 @@ var Table = class {
   /** Lets the computer players act until it is a person's turn, and tells everybody at once. The phones show it one by one. */
   run(steps) {
     const r = this.r, g = r.game, busy = () => g.phase !== "roundEnd" && g.phase !== "gameEnd";
-    for (let k = 0; k < 80 && busy() && this.active() && this.auto(g.turn); k++) steps.push(this.step(apply(g, g.turn, decide(viewFor(g, g.turn), 1))));
+    for (let k = 0; k < 80 && busy() && this.active() && this.auto(g.turn); k++) steps.push(this.step(apply(g, g.turn, think(viewFor(g, g.turn), 1))));
     const show = steps.reduce((n, s2) => n + s2.e.reduce((m, e) => m + SHOW[e.t], 0), 0) * 1.25, s = r.seats[g.turn];
     const left = !this.active() ? 0 : show + (g.phase === "gameEnd" ? 45e3 : g.phase === "roundEnd" ? 2e4 : s && !s.on ? GONE : g.phase === "play" ? TURN : LONG);
     r.deadline = left && this.now() + left;
@@ -742,7 +856,7 @@ var Table = class {
       r.deadline = 0;
       return;
     }
-    this.run([this.step(apply(g, g.turn, decide(viewFor(g, g.turn), 1)))]);
+    this.run([this.step(apply(g, g.turn, think(viewFor(g, g.turn), 1)))]);
   }
 };
 
