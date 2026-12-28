@@ -1,6 +1,110 @@
 // server/src/index.ts
 import { DurableObject } from "cloudflare:workers";
 
+// src/core/solve.ts
+var top = (x) => 31 - Math.clz32(x);
+var bits = (x) => {
+  let n = 0;
+  for (; x; x &= x - 1) n++;
+  return n;
+};
+function sureTricks(hands, lead, m, cap = 4e5) {
+  const H3 = new Int32Array(16), us = teamOf(lead), T2 = m < 4 ? m : -1, seen = /* @__PURE__ */ new Map();
+  let steps = cap;
+  hands.forEach((h, p) => h.forEach((c) => {
+    H3[p * 4 + suitOf(c)] |= 1 << power(c, m);
+  }));
+  const all = (s) => H3[s] | H3[4 + s] | H3[8 + s] | H3[12 + s];
+  const run = (p, s) => {
+    let a = all(s), n = 0;
+    const h = H3[p * 4 + s];
+    while (a && h & 1 << top(a)) {
+      a &= ~(1 << top(a));
+      n++;
+    }
+    return n;
+  };
+  const quick = (p, r2) => {
+    let n = 0;
+    const free = T2 < 0 || !(H3[(p + 1 & 3) * 4 + T2] | H3[(p + 3 & 3) * 4 + T2]);
+    for (let s = 0; s < 4; s++) if (s === T2 || free) n += run(p, s);
+    return Math.min(n, r2);
+  };
+  const more = (p, r2, t) => {
+    if (t <= 0) return true;
+    if (t > r2) return false;
+    if (--steps < 0) return false;
+    const mine = teamOf(p) === us, q = quick(p, r2);
+    if (mine ? q >= t : r2 - q < t) return mine;
+    if (T2 >= 0) {
+      const a = run(p + 1 & 3, T2), b = run(p + 3 & 3, T2), o = Math.max(a, b);
+      if (mine ? r2 - o < t : o >= t) return !mine;
+    }
+    let key = p + "";
+    for (let s = 0; s < 4; s++) {
+      let k = 1, a = all(s);
+      while (a) {
+        const b = 1 << top(a);
+        a &= ~b;
+        k = k * 4 + (H3[s] & b ? 0 : H3[4 + s] & b ? 1 : H3[8 + s] & b ? 2 : 3);
+      }
+      key += "," + k;
+    }
+    const known2 = seen.get(key) ?? 0 * 16 + 15, lo3 = known2 >> 4, hi3 = known2 & 15;
+    if (t <= lo3) return true;
+    if (t > hi3) return false;
+    const w = play(p, 0, p, 0, 0, 0, r2, t, 0, 0, 0, 0);
+    if (steps >= 0) seen.set(key, w ? t << 4 | hi3 : lo3 << 4 | t - 1);
+    return w;
+  };
+  const play = (p, n, bq, ls, bs, bp, r2, t, u0, u1, u2, u3) => {
+    if (n === 4) {
+      const w = teamOf(bq) === us;
+      return more(bq, r2 - 1, w ? t - 1 : t);
+    }
+    const ours = teamOf(p) === us, o = p * 4, follow = n && H3[o + ls], u = [u0, u1, u2, u3];
+    const suits = follow ? [ls] : T2 >= 0 ? [T2, ...[0, 1, 2, 3].filter((s) => s !== T2).sort((a, b) => bits(H3[o + a]) - bits(H3[o + b]))] : [0, 1, 2, 3], mates = n && ((bq ^ p) & 1) === 0;
+    for (const s of suits) {
+      const h = H3[o + s];
+      if (!h) continue;
+      const a = all(s) | u[s];
+      let prev = -1;
+      const c = [];
+      for (let k = 12; k >= 0; k--) {
+        const b = 1 << k;
+        if (!(a & b)) continue;
+        if (h & b) {
+          if (prev !== 1) c.push(k);
+          else c[c.length - 1] = k;
+          prev = 1;
+        } else prev = 0;
+      }
+      if (n === 3 || mates) c.reverse();
+      else if (n && s === ls && bs === ls && c[0] < bp) c.reverse();
+      for (const k of c) {
+        const b = 1 << k, wins = !n || (s === bs ? k > bp : s === T2);
+        H3[o + s] &= ~b;
+        const v = u.slice();
+        v[s] |= b;
+        const w = play(p + 1 & 3, n + 1, wins ? p : bq, n ? ls : s, wins ? s : bs, wins ? k : bp, r2, t, v[0], v[1], v[2], v[3]);
+        H3[o + s] |= b;
+        if (steps < 0) return false;
+        if (w === ours) return w;
+      }
+    }
+    return !ours;
+  };
+  const r = hands[lead].length;
+  let lo2 = quick(lead, r), hi2 = r;
+  while (lo2 < hi2) {
+    const t = lo2 + hi2 + 1 >> 1, w = more(lead, r, t);
+    if (steps < 0) return -1;
+    if (w) lo2 = t;
+    else hi2 = t - 1;
+  }
+  return lo2;
+}
+
 // src/core/game.ts
 var HAND = 12;
 var GROUND = 4;
@@ -30,8 +134,8 @@ function legalCards(hand, trick) {
   return f.length ? f : hand.slice();
 }
 var legalBids = (v) => {
-  const top = Math.max(0, ...v.bids.map((b) => b ?? 0)), out = [];
-  for (let n = Math.max(v.cfg.minBid, top + 1); n <= 13; n++) out.push(n);
+  const top2 = Math.max(0, ...v.bids.map((b) => b ?? 0)), out = [];
+  for (let n = Math.max(v.cfg.minBid, top2 + 1); n <= 13; n++) out.push(n);
   return out;
 };
 var mustBid = (v) => v.cfg.allPass === "dealer" && v.bids.filter((b) => b === 0).length === 3;
@@ -61,28 +165,12 @@ function holds(mine, others, m) {
   }
   return true;
 }
-function takesAll(hands, seat, m) {
-  if (holds(hands[seat], [1, 2, 3].map((k) => (seat + k) % 4).map((p) => ({ cards: hands[p], max: 13, mate: teamOf(p) === teamOf(seat) })), m)) return true;
-  if (hands[seat].length > 5) return false;
-  const us = teamOf(seat), H3 = hands.map((h) => h.slice()), w = (c) => power(c, m) + (suitOf(c) === m ? 20 : 0);
-  const win = (p, t) => {
-    if (t.length === 4) {
-      const q = winnerOf(t, m);
-      return teamOf(q) === us && (!H3[q].length || win(q, []));
-    }
-    const ours = teamOf(p) === us, l = legalCards(H3[p], t).sort((a, b) => w(b) - w(a));
-    for (const c of l) {
-      const i = H3[p].indexOf(c);
-      H3[p].splice(i, 1);
-      t.push({ seat: p, card: c });
-      const r = win((p + 1) % 4, t);
-      t.pop();
-      H3[p].splice(i, 0, c);
-      if (r === ours) return r;
-    }
-    return !ours;
-  };
-  return win(seat, []);
+var COUNTED = 8;
+function fairClaim(hands, seat, m, n) {
+  if (!n) return true;
+  const len = hands[seat].length;
+  if (n === len && holds(hands[seat], [1, 2, 3].map((k) => (seat + k) % 4).map((p) => ({ cards: hands[p], max: 13, mate: teamOf(p) === teamOf(seat) })), m)) return true;
+  return len <= COUNTED && sureTricks(hands, seat, m, 3e6) >= n;
 }
 function rand(s) {
   s.rng = s.rng + 1831565813 | 0;
@@ -161,7 +249,10 @@ function allowed(s, seat, a) {
   if (a.t === "mode") return s.phase === "mode" && legalModes(s.bid).includes(a.m);
   if (a.t === "raise") return seat === s.hakem && legalRaises(s).includes(a.n);
   if (a.t === "answer") return s.phase === "raise" && typeof a.yes === "boolean";
-  if (a.t === "claim") return mayClaim(s, seat, s.hands[seat].length);
+  if (a.t === "claim") {
+    const k = s.hands[seat].length, n = a.n ?? k;
+    return mayClaim(s, seat, k) && Number.isInteger(n) && n <= k && n >= (k > COUNTED ? k : 0);
+  }
   return a.t === "play" && s.phase === "play" && legalCards(s.hands[seat], s.trick).includes(a.c);
 }
 function finish(s, ev, how) {
@@ -187,16 +278,16 @@ function apply(s, seat, a) {
     ev.push({ t: "bid", seat, n: a.n });
     if (a.n < 13 && s.bids.some((b) => b === null)) s.turn = (seat + 1) % 4;
     else {
-      const top = Math.max(...s.bids.map((b) => b ?? 0));
-      if (!top) {
+      const top2 = Math.max(...s.bids.map((b) => b ?? 0));
+      if (!top2) {
         ev.push({ t: "redeal" });
         deal(s, gather(s));
         ev.push({ t: "deal", dealer: s.dealer });
       } else {
-        s.hakem = s.turn = s.bids.indexOf(top);
-        s.bid = top;
+        s.hakem = s.turn = s.bids.indexOf(top2);
+        s.bid = top2;
         s.phase = "drop";
-        ev.push({ t: "hakem", seat: s.hakem, bid: top });
+        ev.push({ t: "hakem", seat: s.hakem, bid: top2 });
         s.hands[s.hakem].push(...s.ground);
         s.ground = [];
         ev.push({ t: "pick", seat: s.hakem });
@@ -236,9 +327,12 @@ function apply(s, seat, a) {
       s.turn = (seat + 2) % 4;
     }
   } else if (a.t === "claim") {
-    const ok = takesAll(s.hands, seat, s.mode);
-    ev.push({ t: "claim", seat, ok, cards: s.hands[seat].slice() });
-    s.tricks[ok ? teamOf(seat) : 1 - teamOf(seat)] += s.hands[seat].length;
+    const k = s.hands[seat].length, n = a.n ?? k, ok = fairClaim(s.hands, seat, s.mode, n), t = teamOf(seat);
+    ev.push({ t: "claim", seat, ok, n, cards: s.hands[seat].slice() });
+    if (ok) {
+      s.tricks[t] += n;
+      s.tricks[1 - t] += k - n;
+    } else s.tricks[1 - t] += k;
     finish(s, ev, "claim");
   } else {
     const h = s.hands[seat];
@@ -330,12 +424,12 @@ function policy(H3, R3, seat, m, hak, n, ls, bs, bp, bseat) {
       T.p = mates ? lo(f) : lo(beat);
       return;
     }
-    const top = hi(f), out = R3[ls] & ~f;
+    const top2 = hi(f), out = R3[ls] & ~f;
     if (n === 2) {
-      T.p = mates && !(out & (1 << top) - 1 & ~((2 << bp) - 1)) ? lo(f) : top;
+      T.p = mates && !(out & (1 << top2) - 1 & ~((2 << bp) - 1)) ? lo(f) : top2;
       return;
     }
-    T.p = 1 << top > out ? top : lo(f);
+    T.p = 1 << top2 > out ? top2 : lo(f);
     return;
   }
   if (m < 4 && H3[o + m] && !(mates && (last || bs === m || 1 << bp > R3[ls]))) {
@@ -524,7 +618,22 @@ function think(v, level) {
   if (v.phase === "play" && mayClaim(v, v.me, v.hand.length)) {
     const { unseen, voids } = known(v);
     const others = [1, 2, 3].map((k) => (v.me + k) % 4).map((p) => ({ cards: unseen.filter((c) => !voids[p * 4 + suitOf(c)]), max: v.counts[p], mate: false }));
-    if (holds(v.hand, others, v.mode)) return { t: "claim" };
+    if (holds(v.hand, others, v.mode)) return { t: "claim", n: v.hand.length };
+    if (v.hand.length <= 5) {
+      let n = -1, same = true;
+      for (let k = 0; k < 60 && same; k++) {
+        guess(v, v.mode, unseen, voids, H);
+        const hands = [0, 1, 2, 3].map((p) => {
+          const h = [];
+          for (let s = 0; s < 4; s++) for (let q = 0; q < 13; q++) if (H[p * 4 + s] & 1 << q) h.push(cardOf(s, q, v.mode));
+          return h;
+        });
+        const x = sureTricks(hands, v.me, v.mode);
+        if (x < 0 || n >= 0 && x !== n) same = false;
+        n = x;
+      }
+      if (same) return { t: "claim", n };
+    }
   }
   const more = v.me === v.hakem && !v.raises ? legalRaises(v) : [];
   if (more.length) {
@@ -558,11 +667,11 @@ function sensible(v) {
   const nextVoid = n < 3 && voids[(v.me + 1 & 3) * 4 + ls];
   const between = (lo2, hi2) => unseen.some((c) => suitOf(c) === ls && power(c, m) > lo2 && power(c, m) < hi2);
   if (suitOf(legal[0]) === ls) {
-    const f = up(legal), beat = bs === ls ? f.filter((c) => power(c, m) > bp) : [], top = f[f.length - 1];
+    const f = up(legal), beat = bs === ls ? f.filter((c) => power(c, m) > bp) : [], top2 = f[f.length - 1];
     if (!beat.length || n === 3 && mates) return [f[0]];
     if (n === 3) return [beat[0]];
-    if (n === 2) return mates && (nextVoid || !between(bp, power(top, m))) ? [f[0]] : [nextVoid ? beat[0] : top];
-    return [.../* @__PURE__ */ new Set([f[0], beat[0], top])];
+    if (n === 2) return mates && (nextVoid || !between(bp, power(top2, m))) ? [f[0]] : [nextVoid ? beat[0] : top2];
+    return [.../* @__PURE__ */ new Set([f[0], beat[0], top2])];
   }
   const trumps = m < 4 ? up(legal.filter((c) => suitOf(c) === m)) : [], cut = trumps.filter((c) => bs !== m || power(c, m) > bp)[0];
   const small = [0, 1, 2, 3].filter((s) => s !== m).map((s) => up(legal.filter((c) => suitOf(c) === s))[0]).filter((c) => c !== void 0), away = small.length ? small : [trumps[0]];
