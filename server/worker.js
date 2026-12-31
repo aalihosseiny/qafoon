@@ -786,6 +786,10 @@ function leads(v, legal) {
     const best = tops.length ? [tops[0]] : [h[h.length - 1], ...h.length > 1 && P(h[0]) >= 9 && !unseen.some((x) => suitOf(x) === s && P(x) > P(h[1]) && P(x) < P(h[0])) ? [h[0]] : []];
     (cut ? cutters : out).push(...best);
   }
+  if (m < 4 && !foeTrumps) {
+    const side = [...out, ...cutters].filter((c) => suitOf(c) !== m);
+    if (side.length) return side;
+  }
   return out.length ? out : cutters;
 }
 var sideTops = (v, legal, unseen, voids, foes) => [0, 1, 2, 3].filter((s) => s !== v.mode && !foes.some((p) => voids[p * 4 + s])).map((s) => legal.filter((c) => suitOf(c) === s).sort((a, b) => power(b, v.mode) - power(a, v.mode))[0]).filter((c) => c !== void 0 && !unseen.some((x) => suitOf(x) === suitOf(c) && power(x, v.mode) > power(c, v.mode)));
