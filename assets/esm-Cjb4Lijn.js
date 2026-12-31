@@ -1,0 +1,2 @@
+const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["./web-DE2IPDrW.js","./dist-Dj_Dpjir.js"])))=>i.map(i=>d[i]);
+import{n}from"./dist-Dj_Dpjir.js";import{t}from"./index-DoRowMfC.js";var e;{let n=e||={};n.Heavy=`HEAVY`,n.Medium=`MEDIUM`,n.Light=`LIGHT`}var r;{let n=r||={};n.Success=`SUCCESS`,n.Warning=`WARNING`,n.Error=`ERROR`}var i=n(`Haptics`,{web:()=>t(()=>import(`./web-DE2IPDrW.js`).then(n=>()=>new n.HapticsWeb),__vite__mapDeps([0,1]),import.meta.url)});export{i as Haptics,e as ImpactStyle,r as t};
