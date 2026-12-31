@@ -9,11 +9,15 @@ var bits = (x) => {
   return n;
 };
 function sureTricks(hands, lead, m, cap = 4e5) {
-  const H3 = new Int32Array(16), us = teamOf(lead), T2 = m < 4 ? m : -1, seen = /* @__PURE__ */ new Map();
-  let steps = cap;
+  const H3 = new Int32Array(16);
   hands.forEach((h, p) => h.forEach((c) => {
     H3[p * 4 + suitOf(c)] |= 1 << power(c, m);
   }));
+  return solver(H3, teamOf(lead), m, cap).most(lead, hands[lead].length);
+}
+function solver(H3, us, m, cap = 4e5) {
+  const T2 = m < 4 ? m : -1, seen = /* @__PURE__ */ new Map();
+  let steps = cap;
   const all = (s) => H3[s] | H3[4 + s] | H3[8 + s] | H3[12 + s];
   const run = (p, s) => {
     let a = all(s), n = 0;
@@ -24,21 +28,21 @@ function sureTricks(hands, lead, m, cap = 4e5) {
     }
     return n;
   };
-  const quick = (p, r2) => {
+  const quick = (p, r) => {
     let n = 0;
     const free = T2 < 0 || !(H3[(p + 1 & 3) * 4 + T2] | H3[(p + 3 & 3) * 4 + T2]);
     for (let s = 0; s < 4; s++) if (s === T2 || free) n += run(p, s);
-    return Math.min(n, r2);
+    return Math.min(n, r);
   };
-  const more = (p, r2, t) => {
+  const more = (p, r, t) => {
     if (t <= 0) return true;
-    if (t > r2) return false;
+    if (t > r) return false;
     if (--steps < 0) return false;
-    const mine = teamOf(p) === us, q = quick(p, r2);
-    if (mine ? q >= t : r2 - q < t) return mine;
+    const mine = teamOf(p) === us, q = quick(p, r);
+    if (mine ? q >= t : r - q < t) return mine;
     if (T2 >= 0) {
       const a = run(p + 1 & 3, T2), b = run(p + 3 & 3, T2), o = Math.max(a, b);
-      if (mine ? r2 - o < t : o >= t) return !mine;
+      if (mine ? r - o < t : o >= t) return !mine;
     }
     let key = p + "";
     for (let s = 0; s < 4; s++) {
@@ -50,17 +54,17 @@ function sureTricks(hands, lead, m, cap = 4e5) {
       }
       key += "," + k;
     }
-    const known2 = seen.get(key) ?? 0 * 16 + 15, lo3 = known2 >> 4, hi3 = known2 & 15;
-    if (t <= lo3) return true;
-    if (t > hi3) return false;
-    const w = play(p, 0, p, 0, 0, 0, r2, t, 0, 0, 0, 0);
-    if (steps >= 0) seen.set(key, w ? t << 4 | hi3 : lo3 << 4 | t - 1);
+    const known2 = seen.get(key) ?? 0 * 16 + 15, lo2 = known2 >> 4, hi2 = known2 & 15;
+    if (t <= lo2) return true;
+    if (t > hi2) return false;
+    const w = play(p, 0, p, 0, 0, 0, r, t, 0, 0, 0, 0);
+    if (steps >= 0) seen.set(key, w ? t << 4 | hi2 : lo2 << 4 | t - 1);
     return w;
   };
-  const play = (p, n, bq, ls, bs, bp, r2, t, u0, u1, u2, u3) => {
+  const play = (p, n, bq, ls, bs, bp, r, t, u0, u1, u2, u3) => {
     if (n === 4) {
       const w = teamOf(bq) === us;
-      return more(bq, r2 - 1, w ? t - 1 : t);
+      return more(bq, r - 1, w ? t - 1 : t);
     }
     const ours = teamOf(p) === us, o = p * 4, follow = n && H3[o + ls], u = [u0, u1, u2, u3];
     const suits = follow ? [ls] : T2 >= 0 ? [T2, ...[0, 1, 2, 3].filter((s) => s !== T2).sort((a, b) => bits(H3[o + a]) - bits(H3[o + b]))] : [0, 1, 2, 3], mates = n && ((bq ^ p) & 1) === 0;
@@ -86,7 +90,7 @@ function sureTricks(hands, lead, m, cap = 4e5) {
         H3[o + s] &= ~b;
         const v = u.slice();
         v[s] |= b;
-        const w = play(p + 1 & 3, n + 1, wins ? p : bq, n ? ls : s, wins ? s : bs, wins ? k : bp, r2, t, v[0], v[1], v[2], v[3]);
+        const w = play(p + 1 & 3, n + 1, wins ? p : bq, n ? ls : s, wins ? s : bs, wins ? k : bp, r, t, v[0], v[1], v[2], v[3]);
         H3[o + s] |= b;
         if (steps < 0) return false;
         if (w === ours) return w;
@@ -94,15 +98,24 @@ function sureTricks(hands, lead, m, cap = 4e5) {
     }
     return !ours;
   };
-  const r = hands[lead].length;
-  let lo2 = quick(lead, r), hi2 = r;
-  while (lo2 < hi2) {
-    const t = lo2 + hi2 + 1 >> 1, w = more(lead, r, t);
-    if (steps < 0) return -1;
-    if (w) lo2 = t;
-    else hi2 = t - 1;
-  }
-  return lo2;
+  return {
+    most(lead, r) {
+      let lo2 = teamOf(lead) === us ? quick(lead, r) : 0, hi2 = r;
+      while (lo2 < hi2) {
+        const t = lo2 + hi2 + 1 >> 1, w = more(lead, r, t);
+        if (steps < 0) return -1;
+        if (w) lo2 = t;
+        else hi2 = t - 1;
+      }
+      return lo2;
+    },
+    /** With n cards on the table and p to play: at least t of r tricks, this one included? null: too much work. */
+    can(p, n, bq, ls, bs, bp, r, t, u) {
+      steps = cap;
+      const w = n ? play(p, n, bq, ls, bs, bp, r, t, u[0], u[1], u[2], u[3]) : more(p, r, t);
+      return steps < 0 ? null : w;
+    }
+  };
 }
 
 // src/core/game.ts
@@ -370,6 +383,20 @@ var count = (x) => {
 var F = new Float64Array(20);
 var CLUMP = 0.8;
 var T = { suit: 0, p: 0 };
+var OPT = {
+  lead: true,
+  infer: true,
+  exact: 5,
+  mult: 1,
+  habit: 1,
+  bar: 0.4,
+  /** Trust in the own hand while bidding. */
+  shade: 0
+};
+var cutBy = (H3, seat, s, m) => {
+  const a = (seat + 1 & 3) * 4, b = (seat + 3 & 3) * 4;
+  return !H3[a + s] && H3[a + m] !== 0 || !H3[b + s] && H3[b + m] !== 0;
+};
 function policy(H3, R3, seat, m, hak, n, ls, bs, bp, bseat) {
   const o = seat * 4;
   if (!n) {
@@ -385,7 +412,7 @@ function policy(H3, R3, seat, m, hak, n, ls, bs, bp, bseat) {
       const h = H3[o + s];
       if (!h || s === m) continue;
       if (h > (R3[s] & ~h)) {
-        const l = 20 - count(h);
+        const l = 20 - count(h) - (OPT.lead && theirs && cutBy(H3, seat, s, m) ? 40 : 0);
         if (l > bl) {
           bl = l;
           best2 = s;
@@ -397,11 +424,11 @@ function policy(H3, R3, seat, m, hak, n, ls, bs, bp, bseat) {
       T.p = hi(H3[o + best2]);
       return;
     }
-    bl = -1;
+    bl = -99;
     for (let s = 0; s < 4; s++) {
       const h = H3[o + s];
       if (!h || s === m) continue;
-      const l = count(h);
+      const l = count(h) + (OPT.lead && m < 4 ? cutBy(H3, seat, s, m) ? -8 : !H3[(seat + 2 & 3) * 4 + s] && H3[(seat + 2 & 3) * 4 + m] ? 8 : 0 : 0);
       if (l > bl) {
         bl = l;
         best2 = s;
@@ -510,6 +537,64 @@ function guess(v, m, unseen, voids, H3) {
     need[p]--;
   }
 }
+function clues(v) {
+  const out = [], m = v.mode, later = [0, 1, 2, 3].map(() => new Int32Array(4));
+  for (const t of [...v.done, v.trick].reverse()) for (let n = t.length - 1; n >= 0; n--) {
+    const { seat, card } = t[n], s = suitOf(card), p = power(card, m);
+    later[seat][s] |= 1 << p;
+    if (seat === v.me) continue;
+    let ls = s, bs = s, bp = -1, b = seat;
+    for (let i = 0; i < n; i++) {
+      const q = suitOf(t[i].card), w = power(t[i].card, m);
+      if (!i) {
+        ls = bs = q;
+        bp = w;
+        b = t[i].seat;
+      } else if (q === bs ? w > bp : q === m) {
+        bs = q;
+        bp = w;
+        b = t[i].seat;
+      }
+    }
+    out.push({ seat, n, s, p, ls, bs, bp, mates: n > 0 && ((b ^ seat) & 1) === 0, later: later[seat].slice() });
+  }
+  return out;
+}
+function fits(H3, m, cs) {
+  let w = 1;
+  for (const c of cs) {
+    const h = H3[c.seat * 4 + c.s] | c.later[c.s], low = lo(h), top2 = hi(h);
+    if (!c.n) {
+      continue;
+    }
+    if (c.s === c.ls) {
+      const beat = c.bs === c.ls ? h & ~((2 << c.bp) - 1) : 0;
+      if (!beat || c.n === 3 && c.mates) {
+        if (low < c.p) w *= 0.45;
+      } else if (c.n === 3) {
+        if (c.p < c.bp) w *= 0.12;
+        else if (lo(beat) < c.p) w *= 0.5;
+      } else if (c.n === 2) {
+        if (c.p < c.bp) w *= c.mates ? 0.7 : 0.25;
+        else if (top2 > c.p) w *= 0.45;
+      } else if (c.p > c.bp ? lo(beat) < c.p && top2 > c.p : low < c.p) w *= 0.5;
+    } else if (c.s === m) {
+      if (c.bs !== m && low < c.p) w *= 0.5;
+    } else {
+      if (low < c.p) w *= 0.5;
+      const t = m < 4 ? H3[c.seat * 4 + m] | c.later[m] : 0;
+      if (t && !c.mates && (c.bs !== m || hi(t) > c.bp)) w *= c.n === 3 ? 0.12 : 0.4;
+    }
+    if (w < 0.02) return 0.02;
+  }
+  return w;
+}
+function guessWell(v, m, unseen, voids, H3, cs) {
+  for (let k = 0; k < 8; k++) {
+    guess(v, m, unseen, voids, H3);
+    if (!OPT.infer || !cs.length || Math.random() < fits(H3, m, cs)) return;
+  }
+}
 function shed(H3, o, m, style) {
   for (let k = 0; k < 4; k++) {
     let bs = -1, bp = 0, bv = 1e9;
@@ -540,6 +625,7 @@ var H = new Int32Array(20);
 var H2 = new Int32Array(20);
 var R = new Int32Array(4);
 var R2 = new Int32Array(4);
+var W = new Int32Array(16);
 var fillR = () => {
   for (let s = 0; s < 4; s++) R[s] = H[s] | H[4 + s] | H[8 + s] | H[12 + s];
 };
@@ -563,20 +649,20 @@ function bestMode(v, modes, times, n) {
     if (!n && m < 4 && v.log.length && v.dealer !== v.me && p[11] > 0.1) p[13] = chances(v, m, times, 0, 13)[13];
     for (const k of n ? [n] : legalBids(v)) {
       if (m > 3 && k !== 13) continue;
-      const ev = gain(k, p[k]) + p[k] * 0.01;
+      const q = Math.min(1, p[k] + OPT.shade * p[k] * (1 - p[k])), ev = gain(k, q) + q * 0.01;
       if (ev > out.ev) out = { m, ev, n: k };
     }
   }
   return out;
 }
-var TIMES = [24, 70, 160];
-var SAMPLES = [0, 14, 70];
+var TIMES = [24, 80, 160];
+var SAMPLES = [0, 40, 120];
 function decide(v, level) {
   if (v.phase === "bid") {
     const all = legalBids(v);
     if (!all.length) return { t: "bid", n: 0 };
     const b = bestMode(v, [0, 1, 2, 3, ...level ? [4, 5, 6] : []], TIMES[level]);
-    const rival = v.scores[1 - teamOf(v.me)], bar = rival > v.cfg.target - 16 ? -1.5 : level === 0 ? 1.5 : 0.4;
+    const rival = v.scores[1 - teamOf(v.me)], bar = rival > v.cfg.target - 16 ? -1.5 : level === 0 ? 1.5 : OPT.bar;
     if (b.ev > bar) return { t: "bid", n: b.n };
     return { t: "bid", n: mustBid(v) ? all[0] : 0 };
   }
@@ -603,8 +689,9 @@ function decide(v, level) {
 }
 function odds(v, times) {
   const { unseen, voids } = known(v), m = v.mode, t = onTable(v), ht = teamOf(v.hakem), n = v.trick.length, hist = Array(15).fill(0);
+  const cs = clues(v);
   for (let i = 0; i < times; i++) {
-    guess(v, m, unseen, voids, H);
+    guessWell(v, m, unseen, voids, H, cs);
     fillR();
     v.trick.forEach((c) => {
       R[suitOf(c.card)] |= bitOf(c.card, m);
@@ -621,7 +708,7 @@ function think(v, level) {
     if (holds(v.hand, others, v.mode)) return { t: "claim", n: v.hand.length };
     if (v.hand.length <= 5) {
       let n = -1, same = true;
-      for (let k = 0; k < 60 && same; k++) {
+      for (let k = 0; k < 120 && same; k++) {
         guess(v, v.mode, unseen, voids, H);
         const hands = [0, 1, 2, 3].map((p) => {
           const h = [];
@@ -662,7 +749,8 @@ function onTable(v) {
 }
 function sensible(v) {
   const legal = legalCards(v.hand, v.trick), n = v.trick.length, m = v.mode;
-  if (!n || legal.length < 2) return legal;
+  if (legal.length < 2) return legal;
+  if (!n) return OPT.habit & 1 ? leads(v, legal) : legal;
   const { ls, bs, bp, b } = onTable(v), up = (x) => x.slice().sort((p, q) => power(p, m) - power(q, m)), mates = teamOf(b) === teamOf(v.me), { unseen, voids } = known(v);
   const nextVoid = n < 3 && voids[(v.me + 1 & 3) * 4 + ls];
   const between = (lo2, hi2) => unseen.some((c) => suitOf(c) === ls && power(c, m) > lo2 && power(c, m) < hi2);
@@ -671,13 +759,36 @@ function sensible(v) {
     if (!beat.length || n === 3 && mates) return [f[0]];
     if (n === 3) return [beat[0]];
     if (n === 2) return mates && (nextVoid || !between(bp, power(top2, m))) ? [f[0]] : [nextVoid ? beat[0] : top2];
-    return [.../* @__PURE__ */ new Set([f[0], beat[0], top2])];
+    const sure = !unseen.some((c) => suitOf(c) === ls && power(c, m) > power(top2, m));
+    return [...new Set(sure ? [f[0], top2] : [f[0], beat[0], top2])];
   }
   const trumps = m < 4 ? up(legal.filter((c) => suitOf(c) === m)) : [], cut = trumps.filter((c) => bs !== m || power(c, m) > bp)[0];
   const small = [0, 1, 2, 3].filter((s) => s !== m).map((s) => up(legal.filter((c) => suitOf(c) === s))[0]).filter((c) => c !== void 0), away = small.length ? small : [trumps[0]];
   if (cut === void 0 || mates && (n === 3 || bs === m || !nextVoid && !between(bp, 13))) return away;
   return n === 3 ? [cut] : [.../* @__PURE__ */ new Set([cut, ...away])];
 }
+function leads(v, legal) {
+  const m = v.mode, { unseen, voids } = known(v), foes = [v.me + 1 & 3, v.me + 3 & 3], mate = v.me + 2 & 3, P = (c) => power(c, m), out = [];
+  const trumpsOut = m < 4 ? unseen.filter((c) => suitOf(c) === m) : [], armed = (p) => trumpsOut.length > 0 && !voids[p * 4 + m], foeTrumps = foes.some(armed);
+  const cutters = [];
+  for (let s = 0; s < 4; s++) {
+    const h = legal.filter((c) => suitOf(c) === s).sort((a, b) => P(b) - P(a));
+    if (!h.length) continue;
+    const over = unseen.filter((c) => suitOf(c) === s && P(c) > P(h[0])).length, tops = h.filter((c) => !unseen.some((x) => suitOf(x) === s && P(x) > P(c)));
+    if (s === m) {
+      if (tops.length) {
+        out.push(tops[0]);
+        if (v.me === v.hakem && foeTrumps && h.length >= 3) return [tops[0], ...sideTops(v, legal, unseen, voids, foes)];
+      } else out.push(h[h.length - 1], ...over === 1 && h.length > 2 ? [h[0]] : []);
+      continue;
+    }
+    const cut = foeTrumps && foes.some((p) => armed(p) && voids[p * 4 + s]) && !(voids[mate * 4 + s] && armed(mate));
+    const best = tops.length ? [tops[0]] : [h[h.length - 1], ...h.length > 1 && P(h[0]) >= 9 && !unseen.some((x) => suitOf(x) === s && P(x) > P(h[1]) && P(x) < P(h[0])) ? [h[0]] : []];
+    (cut ? cutters : out).push(...best);
+  }
+  return out.length ? out : cutters;
+}
+var sideTops = (v, legal, unseen, voids, foes) => [0, 1, 2, 3].filter((s) => s !== v.mode && !foes.some((p) => voids[p * 4 + s])).map((s) => legal.filter((c) => suitOf(c) === s).sort((a, b) => power(b, v.mode) - power(a, v.mode))[0]).filter((c) => c !== void 0 && !unseen.some((x) => suitOf(x) === suitOf(c) && power(x, v.mode) > power(c, v.mode)));
 function easyCard(v, legal) {
   if (Math.random() < 0.22) return legal[Math.random() * legal.length | 0];
   const { unseen, voids } = known(v);
@@ -702,13 +813,16 @@ function bestCard(v, legal, times) {
     return true;
   });
   if (tries.length === 1) return tries[0];
-  const sum = tries.map(() => 0), end = Date.now() + 260;
+  const cs = clues(v), exact = left <= OPT.exact, u = [0, 0, 0, 0], sum = tries.map(() => 0), end = Date.now() + 260;
+  times *= OPT.mult;
   for (let k = 0; k < times && (k < 12 || Date.now() < end); k++) {
-    guess(v, m, unseen, voids, H);
+    guessWell(v, m, unseen, voids, H, cs);
     fillR();
     v.trick.forEach((t) => {
       R[suitOf(t.card)] |= bitOf(t.card, m);
     });
+    if (exact) W.set(H.subarray(0, 16));
+    const sol = exact ? solver(W, ht, m, 6e3) : null;
     for (let i = 0; i < tries.length; i++) {
       H2.set(H);
       R2.set(R);
@@ -731,8 +845,22 @@ function bestCard(v, legal, times) {
         c = 0;
         l--;
       }
+      let sure = null;
+      if (sol) {
+        const o = v.me * 4 + s;
+        W[o] &= ~(1 << p);
+        u.fill(0);
+        if (c) {
+          v.trick.forEach((t) => {
+            u[suitOf(t.card)] |= bitOf(t.card, m);
+          });
+          u[s] |= 1 << p;
+        }
+        sure = l ? sol.can(turn, c, b, ls, bs, bp, l, need - won, u) : won >= need;
+        W[o] |= 1 << p;
+      }
       won += rollout(H2, R2, m, v.hakem, turn, c, ls, bs, bp, b, l);
-      const val = (won >= need ? 1 : 0) + won * 0.03;
+      const val = sure === null ? (won >= need ? 1 : 0) + won * 0.03 : (sure ? 1 : 0) + (won >= need ? 0.25 : 0) + won * 0.01;
       sum[i] += mine ? val : -val;
     }
   }
@@ -1084,6 +1212,15 @@ var TableObject = class extends DurableObject {
     }
     const p = this.pid(ws);
     if (!p) return;
+    if (m.t === "net") {
+      const seat = this.room?.seats.findIndex((s) => s?.pid === p) ?? -1, q = Math.min(3, Math.max(0, m.q | 0));
+      if (seat < 0) return;
+      for (const o of this.ctx.getWebSockets()) if (o !== ws && this.pid(o)) try {
+        o.send(JSON.stringify({ t: "net", seat, q }));
+      } catch {
+      }
+      return;
+    }
     await this.use((t) => {
       if (m.t === "act") t.act(p, m.a, m.q);
       else if (m.t === "next") t.act(p, { t: "next" }, m.q);

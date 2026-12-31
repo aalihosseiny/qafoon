@@ -5,7 +5,7 @@
   "compatibility_date": "2026-06-01",
   "workers_dev": true,
   "assets": { "directory": "./", "run_worker_first": ["/new", "/quick", "/table/*", "/health"] },
-  "vars": { "ORIGINS": "https://aalihosseiny.github.io,https://qafoon.aalihosseiny1.workers.dev" },
+  "vars": { "ORIGINS": "https://qafoon.ir,https://www.qafoon.ir,https://aalihosseiny.github.io,https://qafoon.aalihosseiny1.workers.dev" },
   "durable_objects": { "bindings": [{ "name": "TABLE", "class_name": "TableObject" }, { "name": "LOBBY", "class_name": "LobbyObject" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["TableObject", "LobbyObject"] }]
 }
